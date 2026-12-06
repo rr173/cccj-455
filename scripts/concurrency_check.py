@@ -5,7 +5,10 @@
   A. 起一个独立临时库的后端，12 个线程同时领同一件 -> 恰好 1 个成功；
   B. 8 个线程用同一个写操作编号并发领件 -> 全部返回同一首次结果（幂等）；
   C. 连续 10 轮「发布分拆版本」与「旧单签收」并发交错，
-     逐轮校验结果只能对应某种确定的受理顺序，不出现矛盾回执。
+     逐轮校验结果只能对应某种确定的受理顺序，不出现矛盾回执；
+  D. 代收现金并发缴款 / 同编号幂等 / 封账×签收 5 轮交错；
+  E. 水损案件：8 线程并发换同一张临签恰好 1 个赢家，
+     以及「开案扣留 × 领件」交错只有两种可解释结局且扣留状态与赢家一致。
 
 用法：
     python scripts/concurrency_check.py [--port 8012]
@@ -424,6 +427,97 @@ def main() -> int:
         seqs = [e["seq"] for e in ev["events"]]
         expect(seqs == sorted(seqs), f"event_log seq 仍单调（共 {len(seqs)} 条）")
 
+        # ---------------------------------------------------------------- E
+        print("\n[E] 水损案件：并发换签唯一赢家 + 开案×领件交错可解释")
+        st, r, _ = http("POST", base + "/api/packages", {
+            "operation_id": "CONC-INC-IN-1", "package_no": "PKG-INC-C1",
+            "paper_number": "青梧巷常号"})
+        assert st == 200, r
+        st, r, _ = http("POST", base + "/api/packages", {
+            "operation_id": "CONC-INC-IN-2", "package_no": "PKG-INC-C2",
+            "paper_number": "青梧巷竞速1号"})
+        assert st == 200, r
+        st, r, _ = http("POST", base + "/api/incidents", {
+            "operation_id": "CONC-INC-OPEN", "incident_no": "AC-CONC-INC",
+            "operator": "conc", "note": "并发检查案件",
+            "package_nos": ["PKG-INC-C1", "PKG-INC-C2"],
+            "tags": [
+                {"tag_no": "LT-CI-1",
+                 "candidate_package_nos": ["PKG-INC-C1", "PKG-INC-C2"]},
+                {"tag_no": "LT-CI-2", "candidate_package_nos": ["PKG-INC-C2"]},
+            ]})
+        assert st == 200, r
+
+        def inc_swap_once(i: int):
+            return http("POST", base + "/api/incidents/AC-CONC-INC/swaps", {
+                "operation_id": f"CONC-INC-SWAP-{i}",
+                "tag_no": "LT-CI-1", "package_no": "PKG-INC-C1"})
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            inc_results = list(pool.map(inc_swap_once, range(8)))
+        inc_wins = [x for x in inc_results if x[0] == 200]
+        inc_locked = [x for x in inc_results
+                      if x[0] == 409
+                      and x[1].get("detail", {}).get("code") == "tag_already_swapped"]
+        print(f"    并发换签 LT-CI-1：成功 {len(inc_wins)}，已换锁定 {len(inc_locked)}，"
+              f"其他 {8 - len(inc_wins) - len(inc_locked)}")
+        expect(len(inc_wins) == 1, "8 线程并发换同一临签恰好 1 个成功")
+        expect(len(inc_locked) == 7, "其余 7 个得到 tag_already_swapped")
+        st, inc, _ = http("GET", base + "/api/incidents/AC-CONC-INC")
+        expect(len(inc["swaps"]) == 1
+               and inc["swaps"][0]["package_no"] == "PKG-INC-C1",
+               "案件中只有一条换签且配对正确")
+        st, det, _ = http("GET", base + "/api/packages/PKG-INC-C1/detention")
+        expect(det["detained"] is False, "赢家换签后 C1 解除扣留")
+        st, det2, _ = http("GET", base + "/api/packages/PKG-INC-C2/detention")
+        expect(det2["detained"] is True, "同组未换的 C2 继续扣留")
+
+        # E2：开案扣留与领件并发交错（单件案件）：两种结局互斥且与扣留状态一致。
+        st, r, _ = http("POST", base + "/api/packages", {
+            "operation_id": "CONC-INC-IN-RACE", "package_no": "PKG-INC-RACE",
+            "paper_number": "青梧巷常号"})
+        assert st == 200, r
+        race_bar = threading.Barrier(2)
+        race_out: dict[str, tuple] = {}
+
+        def race_open():
+            race_bar.wait()
+            race_out["open"] = http("POST", base + "/api/incidents", {
+                "operation_id": "CONC-INC-RACE-OPEN", "incident_no": "AC-CONC-RACE",
+                "package_nos": ["PKG-INC-RACE"],
+                "tags": [{"tag_no": "LT-CR",
+                          "candidate_package_nos": ["PKG-INC-RACE"]}]})
+
+        def race_claim():
+            race_bar.wait()
+            race_out["claim"] = http("POST", base + "/api/packages/PKG-INC-RACE/claim", {
+                "operation_id": "CONC-INC-RACE-CLAIM",
+                "courier_id": "COUR-INC", "courier_name": "案件竞速员"})
+
+        t1 = threading.Thread(target=race_open)
+        t2 = threading.Thread(target=race_claim)
+        t1.start(); t2.start(); t1.join(); t2.join()
+        os_, oj, _ = race_out["open"]
+        cs, cj, _ = race_out["claim"]
+        st, det_race, _ = http("GET", base + "/api/packages/PKG-INC-RACE/detention")
+        if os_ == 200:
+            explainable = (cs == 409
+                           and cj.get("detail", {}).get("code")
+                           == "package_detained_by_incident"
+                           and det_race["detained"] is True)
+            print(f"    开案×领件：开案先提交 open=200；领件={cs} "
+                  f"{cj.get('detail', {}).get('code')}；当前扣留={det_race['detained']}")
+        else:
+            ocode = oj.get("detail", {}).get("code")
+            explainable = (cs == 200
+                           and ocode in ("package_not_in_cabinet",
+                                         "package_has_active_claim")
+                           and det_race["detained"] is False)
+            print(f"    开案×领件：领件先提交 claim=200；开案={os_} {ocode}；"
+                  f"当前扣留={det_race['detained']}")
+        expect(explainable,
+               "开案×领件交错只有两种可解释结局，且扣留状态与先提交的赢家一致")
+
     finally:
         stop_server(proc, log_f)
 
@@ -434,7 +528,8 @@ def main() -> int:
             print(" -", f)
         print(f"服务器日志：{log_path}")
         return 1
-    print("✅ 并发与受理顺序检查全部通过（争领唯一赢家、同编号幂等、交错可解释）")
+    print("✅ 并发与受理顺序检查全部通过（争领唯一赢家、同编号幂等、交错可解释、"
+          "代收并发约束、水损换签唯一赢家与开案×领件互斥结局）")
     return 0
 
 

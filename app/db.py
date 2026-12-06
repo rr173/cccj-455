@@ -300,6 +300,101 @@ CREATE TABLE IF NOT EXISTS reservation_audit (
 );
 CREATE INDEX IF NOT EXISTS idx_resv_audit_res ON reservation_audit(reservation_no, id);
 
+-- ---------------------------------------------------------------------------
+-- 面单水损事故：临签 <-> 正式件号 的身份核对案件
+-- ---------------------------------------------------------------------------
+
+-- 一次水损事故（事故编号由柜台登记）；案内「正式件号全集」与「临签全集」等量，
+-- 组内实物与入柜记录确为同一批，只有对应关系未知，每个件号恰好用一次。
+CREATE TABLE IF NOT EXISTS incidents (
+    incident_no     TEXT PRIMARY KEY,          -- 事故编号（柜台登记，全局唯一）
+    operator        TEXT NOT NULL,
+    note            TEXT,                       -- 事故情况说明
+    group_size      INTEGER NOT NULL,           -- 组内件数 = 临签数
+    status          TEXT NOT NULL,              -- active|completed（全部临签换回后 completed）
+    open_seq        INTEGER NOT NULL,           -- 开案写操作受理序号
+    opened_at       TEXT NOT NULL,
+    completed_at    TEXT
+);
+
+-- 案件组内的正式件号全集：开案后整组 hold_state='detained'（扣留）；
+-- 对应临签成功换签后，该行置 released 并记下占据该位置的临签与受理序号。
+CREATE TABLE IF NOT EXISTS incident_packages (
+    incident_no       TEXT NOT NULL REFERENCES incidents(incident_no),
+    package_no        TEXT NOT NULL REFERENCES packages(package_no),
+    ordinal           INTEGER NOT NULL,         -- 开案登记顺序
+    hold_state        TEXT NOT NULL,            -- detained|released
+    swapped_tag_no    TEXT,                     -- 换回时配对的临签
+    swap_seq          INTEGER,
+    swapped_at        TEXT,
+    PRIMARY KEY (incident_no, package_no)
+);
+CREATE INDEX IF NOT EXISTS idx_inc_pkg_package ON incident_packages(package_no);
+-- 同一件同一时刻至多被一个未办结扣留的案件占用（应用层先查 + 部分唯一索引双保险）。
+CREATE UNIQUE INDEX IF NOT EXISTS ux_incident_active_hold
+    ON incident_packages(package_no) WHERE hold_state='detained';
+
+-- 临签：案内 (incident_no, tag_no) 唯一；tag_no 另加全局唯一约束，
+-- 实物临签编号不跨案件复用。state=swapped 后候选清单冻结、不可再更正。
+CREATE TABLE IF NOT EXISTS incident_tags (
+    incident_no         TEXT NOT NULL REFERENCES incidents(incident_no),
+    tag_no              TEXT NOT NULL,
+    ordinal             INTEGER NOT NULL,
+    state               TEXT NOT NULL,         -- open|swapped
+    candidates_json     TEXT NOT NULL,          -- 当前候选正式件号有序 JSON 列表
+    clue_note           TEXT,                    -- 开案残存线索或最近一次更正原因
+    swapped_package_no  TEXT,                   -- 已换回的正式件号
+    swap_seq            INTEGER,
+    swapped_at          TEXT,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (incident_no, tag_no),
+    UNIQUE (tag_no)
+);
+CREATE INDEX IF NOT EXISTS idx_inc_tag_incident ON incident_tags(incident_no);
+
+-- 每张临签候选清单的历次版本：revision 0 为开案初始清单，成批更正逐次追加。
+CREATE TABLE IF NOT EXISTS incident_candidate_revisions (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_no      TEXT NOT NULL,
+    tag_no           TEXT NOT NULL,
+    revision         INTEGER NOT NULL,
+    candidates_json  TEXT NOT NULL,
+    reason           TEXT NOT NULL,              -- 线索或更正原因（必填留痕）
+    operator         TEXT,
+    seq              INTEGER NOT NULL,           -- 该次写操作受理序号
+    created_at       TEXT NOT NULL,
+    UNIQUE (incident_no, tag_no, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_inc_rev_tag ON incident_candidate_revisions(incident_no, tag_no);
+
+-- 已完成的换签：登记即已发生的实物动作，后续更正不能改写或重用该组内位置。
+-- 案内一张临签至多换一次、一个正式件号位置至多被占用一次（双唯一约束）。
+CREATE TABLE IF NOT EXISTS incident_swaps (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_no   TEXT NOT NULL REFERENCES incidents(incident_no),
+    tag_no        TEXT NOT NULL,
+    package_no    TEXT NOT NULL,
+    operation_id  TEXT NOT NULL,
+    operator      TEXT,
+    note          TEXT,
+    seq           INTEGER NOT NULL,
+    created_at    TEXT NOT NULL,
+    UNIQUE (incident_no, tag_no),
+    UNIQUE (incident_no, package_no)
+);
+CREATE INDEX IF NOT EXISTS idx_inc_swap_package ON incident_swaps(package_no);
+
+-- 案件操作留痕（开案 / 成批更正 / 换签）。
+CREATE TABLE IF NOT EXISTS incident_audit (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_no   TEXT NOT NULL,
+    at            TEXT NOT NULL,
+    op            TEXT NOT NULL,
+    detail_json   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_inc_audit_case ON incident_audit(incident_no, id);
+
 CREATE TABLE IF NOT EXISTS write_ops (
     operation_id    TEXT PRIMARY KEY,
     op_type         TEXT NOT NULL,

@@ -157,3 +157,53 @@ class ReservationClaimIn(BaseModel):
     courier_name: str = Field(min_length=1, max_length=64)
     start_min: int = Field(ge=0, le=1440, description="计划中的具体上门起始分钟；固定后不可再改")
     operator: str | None = Field(default="courier-app", max_length=64)
+
+
+# ---------------------------------------------------------------------------
+# 面单水损事故：临签 <-> 正式件号 身份核对案件
+# ---------------------------------------------------------------------------
+
+class IncidentTagIn(BaseModel):
+    tag_no: str = Field(min_length=1, max_length=64, description="柜员贴在实物上的临签编号")
+    candidate_package_nos: list[str] = Field(
+        min_length=1,
+        description="按残存线索列出的可能对应的正式件号（必须全部属于本案件号全集）",
+    )
+    clue: str | None = Field(default=None, max_length=500, description="这张临签的残存线索说明")
+
+
+class IncidentOpenIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
+    incident_no: str = Field(min_length=1, max_length=64, description="事故编号（柜台登记，全局唯一）")
+    operator: str | None = Field(default="counter-01", max_length=64)
+    note: str | None = Field(default=None, max_length=500, description="事故情况说明")
+    package_nos: list[str] = Field(
+        min_length=1, description="受影响的正式件号全集；只能含仍在柜、未签收、未被其他案件扣留的件"
+    )
+    tags: list[IncidentTagIn] = Field(
+        min_length=1, description="等量且互不重复的临签及其候选清单；数量必须等于 package_nos"
+    )
+
+
+class CandidateCorrectionItemIn(BaseModel):
+    tag_no: str = Field(min_length=1, max_length=64, description="要更正候选清单的未换签临签")
+    candidate_package_nos: list[str] = Field(
+        min_length=1, description="整单替换后的候选正式件号清单"
+    )
+    reason: str = Field(min_length=2, max_length=500, description="线索或更正原因（必填留痕）")
+
+
+class CandidateCorrectionIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
+    operator: str | None = Field(default="counter-01", max_length=64)
+    corrections: list[CandidateCorrectionItemIn] = Field(
+        min_length=1, description="成批更正项；只允许针对尚未换签的临签"
+    )
+
+
+class TagSwapIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
+    tag_no: str = Field(min_length=1, max_length=64, description="提交换回的临签编号")
+    package_no: str = Field(min_length=1, max_length=64, description="拟换回的正式件号")
+    note: str | None = Field(default=None, max_length=500, description="换回核对说明（可选留痕）")
+    operator: str | None = Field(default="counter-01", max_length=64)

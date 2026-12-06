@@ -26,6 +26,14 @@
   领件时必须同时固定本人与具体上门分钟并再次通过全局复核才发领件单；
   签收保留所占用的十分钟与固定路线入口，退回即解除固定并取消预约，
   门牌版使入口失去唯一去处时自动取消未领预约、保留已领/已签收占用；
+- **面单水损事故（临签换正式件号）**：开案登记事故编号、受影响正式件号全集、
+  等量互不重复的临签与每张临签的残存线索候选；候选图连同已完成换签必须始终存在
+  「每件恰用一次」的完整一一对应，否则开案/更正整批不生效；开案即扣留整组、
+  停止领取与新建上门预约、取消组内原有未领取预约并释放运力（记明原因），柜内其他件照常；
+  成批更正只允许针对未换临签且留痕；查询时每张未换临签只列出**能出现在至少一种完整
+  对应中**的件号；换签实行「所有完整对应都配成同一对」的强判定，成功才登记实物换签
+  并解除该件扣留，已换位置不可改写/重用；解扣件按届时去处与原领件规则继续（去处仍待
+  确认则仍不能直接领），同一已解扣件可用新案件登记再次事故；
 - 所有写操作支持 `operation_id` 幂等重放；并发受理按 SQLite 写事务排成
   可解释的顺序；重启后全部状态可查。
 
@@ -45,20 +53,24 @@
 │   ├── cod.py             # 代收现金：班次/凭据/缴款/冲正、流水账本与交班单
 │   ├── scheduling.py      # 预约运力求解器：有向路程 + 10 分钟上门 + 固定任务回溯排程
 │   ├── reservations.py    # 预约配置/受理/固定领件/取消、签收退回挂钩、门牌版联动
+│   ├── incidents.py       # 水损案件：完美匹配引擎、开案/候选更正/强判定换签、扣留闸门与查询
 │   ├── schemas.py         # Pydantic 请求模型（所有写请求必带 operation_id）
-│   └── serializers.py     # 行 -> API 字典（附带实时 resolution / 签收可签性）
+│   └── serializers.py     # 行 -> API 字典（附带实时 resolution / 签收可签性 / 案件扣留）
 ├── scripts/
 │   ├── demo.py            # 可复跑剧本（纯标准库 HTTP 客户端）+ --verify 重启核对
 │   ├── cod_demo.py        # 代收交班剧本：跨件缴款在下一班被冲正 + 重启核对
 │   ├── reservation_demo.py# 预约剧本：换人接第二张 + 挤兑领件被拒 + 门牌联动 + --verify
+│   ├── incident_demo.py   # 水损案件剧本：多候选被整组唯一强制换回 + 更正/并发 + --verify 续办
 │   ├── run_demo.sh        # 一键：重置库 → 启动 → 剧本 → 重启 → 持久化核对
 │   ├── run_cod_demo.sh    # 代收交班一键剧本（独立库 data/cod_demo.db）
 │   ├── run_reservation_demo.sh  # 预约一键剧本（独立库 data/reservation_demo.db）
-│   └── concurrency_check.py  # 争领竞争 / 同编号并发幂等 / 发布×签收 / 代收缴款×封账交错
+│   ├── run_incident_demo.sh     # 水损案件一键剧本（独立库 data/incident_demo.db，含重启续办）
+│   └── concurrency_check.py  # 争领竞争 / 同编号并发幂等 / 发布×签收 / 代收缴款×封账 / 水损换签×开案交错
 ├── tests/
 │   ├── test_flow.py       # 9 组 unittest，门牌/领退/签收核心规则（TestClient + 临时库）
 │   ├── test_cod_flow.py   # 13 组 unittest，代收签收/缴款/冲正/封账/交班单规则
-│   └── test_reservation_flow.py  # 21 组 unittest，预约承诺/求解/固定领件/取消/门牌联动/并发
+│   ├── test_reservation_flow.py  # 21 组 unittest，预约承诺/求解/固定领件/取消/门牌联动/并发
+│   └── test_incident_flow.py    # 15 组 unittest，开案/匹配口径/更正/换签强判定/扣留闸门/重启/并发
 ├── requirements.txt       # fastapi / uvicorn / pydantic
 ├── requirements-dev.txt    # 测试用 httpx（FastAPI TestClient 依赖）
 └── README.md
@@ -190,17 +202,61 @@ python scripts/reservation_demo.py --base-url http://127.0.0.1:8015
 python scripts/reservation_demo.py --base-url http://127.0.0.1:8015 --verify
 ```
 
+面单水损事故（临签换正式件号）一键示例（独立库 `data/incident_demo.db`，端口 8017，
+含重启核对与续办；完整 HTTP 规则与 curl 见第 9 节）：
+
+```bash
+bash scripts/run_incident_demo.sh
+# 或指定端口/解释器：
+PORT=8018 PYTHON=/path/to/venv/bin/python bash scripts/run_incident_demo.sh
+```
+
+剧本第一阶段（**74 项断言**）用 5 件/5 签的组合矩阵演示题目必演的核心故事：
+
+- 开案 `AC-WATER-20261206-01` 登记 5 个正式件号与 `LT-W-01..05` 五张临签；
+  开案事务取消 A/B 开案前的两张未领取预约（`cancel_kind=case_detention`）、
+  派程清空释放运力；组外件 `PKG-INC-O1` 同期照常领取签收；
+- **`LT-W-02` 原始候选有 `[A,B,C]` 三个，但 `PKG-INC-C` 只出现在它的候选里，
+  组内每件必须恰用一次 → 所有完整对应都把 `LT-W-02↔C` 配成一对**；
+  查询返回 `possible_package_nos=[PKG-INC-C]`、`forced_package_no=PKG-INC-C`；
+- 两次错误换签分别收到 `swap_pair_not_in_complete_matching`（T2→A）与
+  `swap_pair_not_unanimous`（T1→A，A/B 仍有两种对应），均不落库；
+  强配对 T2→C 成功后 C 解扣，按 E-WC 现有规则领取并扫码签收恢复派送；
+  其余未换件（A/B/E）的领取被 `package_detained_by_incident` 拦截，
+  对扣留件新建上门预约同样被拦，A/B/E 继续留柜；
+- 扣留期间完成 E 的拆分去处确认（E-WE→E-WE1/E-WE2 中确认 E-WE1）与门牌 v3
+  纯换号发布；破坏完整对应的成批更正被 `candidate_correction_no_complete_matching`
+  整批回滚且原清单不变；合法更正把 LT-W-04 钉到 D 后换签、D 恢复派送；
+- 8 线程并发换同一张临签恰好 1 成功、7 个 `tag_already_swapped`；
+  第一阶段结束案件停在 2/5 已换。
+
+第二、三阶段杀后端、用同一 SQLite 文件重启，`incident_demo.py --verify`
+（**40 项断言**）核对换签/更正/事件序列持久后，续办 LT-W-05→E、
+最后一批线索把 LT-W-01 钉到 B 并依次换完 T1/T3，案件办结，
+A（绑定 v3 新门牌）/B 按原规则签收；再用**新案件**
+`AC-WATER-20261207-02` 登记同一个已解扣且仍在柜的 E 的再次事故，
+重演一次「多候选临签被整组唯一强制」并办结，E 的两次案件参与历史完整保留。
+
+单独运行剧本（后端已在任意地址启动时）：
+
+```bash
+python scripts/incident_demo.py --base-url http://127.0.0.1:8017
+python scripts/incident_demo.py --base-url http://127.0.0.1:8017 --verify
+```
+
 规则回归测试：
 
 ```bash
 python -m unittest discover -s tests -v
-# 仅预约模块：
-python -m unittest tests.test_reservation_flow -v
+# 仅水损案件模块：
+python -m unittest tests.test_incident_flow -v
 ```
 
-当前共 **43 组用例**全部通过：门牌侧 9 组、代收侧 13 组、预约侧 21 组
-（含 8 线程争同一件预约、8 线程争同一张预约的固定领件、两件运力竞争的
-并发承诺各恰好一个赢家，以及求解器有向路程/等待/固定保留的纯单元测试）。
+当前共 **58 组用例**全部通过：门牌侧 9 组、代收侧 13 组、预约侧 21 组、
+水损案件侧 15 组（开案资格/整组扣留/完美匹配生效条件/查询可行边口径/
+换签一致性强判定/更正原子性与位置锁定/取消预约释放运力/三类领件闸门/
+扣留期间发布与确认/解扣后待确认仍不能领/同件新案件/幂等/重启续办/
+3 组线程并发与匹配引擎单测）。
 
 ---
 
@@ -255,8 +311,15 @@ python -m unittest tests.test_reservation_flow -v
 | GET | `/api/reservations/{reservation_no}` | 预约详情（窗口、状态、固定人/时刻、领件单、审计留痕） |
 | POST | `/api/reservations/{reservation_no}/cancel` | 柜员取消尚未领走（booked）的预约 |
 | POST | `/api/reservations/{reservation_no}/claim` | 预约件固定领件：必带本人 courier_id 与具体 start_min，全局复核通过才发领件单 |
+| GET | `/api/incidents` | 水损案件列表（可按 `package_no=`、`status=active\|completed` 过滤） |
+| POST | `/api/incidents` | 开案：事故编号 + 件号全集 + 等量临签及候选；完整对应校验通过才整组扣留并取消旧预约 |
+| GET | `/api/incidents/{incident_no}` | 案件详情：各临签当前候选、`possible_package_nos`/`forced_package_no`、更正版本、已完成换签、取消的预约与审计 |
+| POST | `/api/incidents/{incident_no}/candidate-corrections` | 成批更正未换临签候选清单（每条带原因）；无完整对应则整批拒绝 |
+| POST | `/api/incidents/{incident_no}/swaps` | 提交一张临签 + 拟换回件号；仅当所有完整对应一致配对才登记换签并解除该件扣留 |
+| GET | `/api/packages/{package_no}/detention` | 按件查当前是否扣留、对应案件及全部案件组内位置历史 |
 
-> 预约状态机与运力规则见第 8 节。预约件**不能**走 `POST /api/packages/{package_no}/claim`
+> 预约状态机与运力规则见第 8 节；水损案件的完整业务口径、匹配规则与 curl 序列见第 9 节。
+> 预约件**不能**走 `POST /api/packages/{package_no}/claim`
 > 旧入口（返回 `409 package_has_reservation_use_scheduled_claim`）；未预约件仍按原方式
 > 领退签收，且不参与预约运力核算。
 
@@ -596,7 +659,7 @@ curl -s -X POST $B/api/cod/reversals -H 'Content-Type: application/json' -d "{
 
 ## 7. 已验证的检查清单
 
-- `python -m unittest discover -s tests`：**43 组用例全部通过**——门牌侧 9 组
+- `python -m unittest discover -s tests`：**58 组用例全部通过**——门牌侧 9 组
   （版内双射、基线冲突、整批回滚、撤除编号不可复用、接替入口有效性、
   旧号复用候选冻结、分拆全流程、死路/缺原入口、候选外确认拒绝、合并旧单
   拦截、换号交换身份连续签收、幂等重放/篡改拒绝、重启持久化），代收侧 13 组
@@ -607,18 +670,32 @@ curl -s -X POST $B/api/cod/reversals -H 'Content-Type: application/json' -d "{
   重复拦截、缺路程拒绝、故事 A 换人重排、故事 B 坏钉选拒绝与合规钉选成功、
   旧领件入口拦截、窗口/出勤校验、柜员取消/退回释放/重约、签收保留占用、
   门牌分拆取消未领并保留在途与已签占用、纯换号有效、幂等重放、3 组并发
-  竞争、求解器有向路程/等待/缺腿/固定保留单测）。
+  竞争、求解器有向路程/等待/缺腿/固定保留单测），水损案件侧 15 组
+  （开案扣留与可行边查询口径、开案各类校验整批回滚、签收/在途/他案扣留
+  资格排除、开案取消 booked 预约释放运力并拦截三类领件、扣留期间发布门牌
+  与去处确认、换签强一致判定与解扣恢复派送、更正原子性/已换签锁定/位置
+  不可重用、换签后去处仍待确认不能直接领、同件新案件再事故、开案幂等重放、
+  重启续办、同签并发唯一赢家、解扣后争领唯一赢家、开案×领件互斥结局、
+  匹配引擎矩阵单测）。
 - `bash scripts/run_demo.sh`：门牌剧本 40 项 + 重启核对 15 项断言全部通过。
 - `bash scripts/run_cod_demo.sh`：代收交班剧本 66 项 + 重启核对 8 项断言
   全部通过，含「跨件缴款在下一班被冲正」时两班交班单与逐件余额的记账对照。
 - `bash scripts/run_reservation_demo.sh`：预约剧本 50 项 + 重启核对 20 项
   断言全部通过，含「R1 换人接 R2」「挤掉其他承诺的领件被拒」「门牌分拆
   自动取消」与重启后固定安排/计划一致性。
+- `bash scripts/run_incident_demo.sh`：水损案件剧本第一阶段 74 项 + 重启核对
+  续办 40 项断言全部通过，含「LT-W-02 三候选被整组唯一强制到 C」「两次错误
+  换签被拒」「坏更正整批回滚 / 好更正钉到 D」「C/D 先恢复派送、A/B/E 留柜」
+  「8 线程并发换签唯一赢家」「重启后续办完案件」「同一 E 用新案件再次事故」。
 - `python scripts/concurrency_check.py`：争领唯一赢家、同编号幂等、
   10 轮门牌交错可解释，以及代收并发缴款超缴拦截、同编号并发只核销一次、
-  5 轮封账×签收交错两种结局均可解释。预约并发另由
+  5 轮封账×签收交错两种结局均可解释；`[E]` 段另验证 8 线程并发换同一张
+  临签恰好 1 个成功/7 个 `tag_already_swapped`，以及「开案扣留×领件」
+  交错的两种互斥可解释结局且扣留状态与赢家一致。预约并发另由
   `tests/test_reservation_flow.py` 的 3 组线程用例覆盖（同件并发预约唯一
-  受理、同预约并发固定领件唯一成功、运力竞争下两个新承诺恰好一成一拒）。
+  受理、同预约并发固定领件唯一成功、运力竞争下两个新承诺恰好一成一拒）；
+  水损并发另由 `tests/test_incident_flow.py` 的 3 组线程用例覆盖
+  （同签并发换签唯一赢家、解扣后争领唯一赢家、开案×领件互斥结局）。
 
 ---
 
@@ -860,3 +937,260 @@ curl -s -X POST $B/api/claims/$CLAIM/sign -H 'Content-Type: application/json' -d
   travel_times / reservations / reservation_audit`），后端无内存态；
   `scripts/run_reservation_demo.sh` 的重启核对验证同一库文件重启后预约状态、
   固定人/分钟、冻结标志与计划一致性。
+
+---
+
+## 9. 面单水损事故：临签换回正式件号（身份核对案件）
+
+### 9.1 业务口径与组合判定
+
+代收点一组包裹的纸单面单进水，实物与入柜记录（`packages` 正式件号）同批但
+对应关系未知。柜员把实物留在柜内、每件贴一张临签，按残存线索登记每张临签
+**可能对应**的正式件号；核清一张就把该临签换回正式件号并让该件恢复派送，
+分不清的继续留柜。
+
+形式化地，案件有两侧各 `n` 个点：临签集合 `T`（`incident_tags`）与正式
+件号全集 `P`（`incident_packages`），候选清单是二分图边。组内每个件号
+必须恰好用一次，因此任意时刻的状态必须能扩展成一个**完美匹配**；已完成的
+换签是固定边，从残图中移除对应两侧后再求解。
+
+三条判定口径（`app/incidents.py`，Kuhn 增广 + 强制边测试，组规模为小规模）：
+
+1. **生效条件**：开案与每次成批更正后，「已换签固定对 + 未换临签当前候选」
+   仍存在完美匹配，否则整批拒绝、不写任何状态
+   （`409 incident_no_complete_matching` /
+   `409 candidate_correction_no_complete_matching`）。
+2. **查询口径**：每张未换临签的 `possible_package_nos` 只包含**能出现在至少
+   一种完整对应中**的件号——对每条候选边强制配对后看剩余残图是否仍有完美
+   匹配；仅仅出现在原始 `candidate_package_nos` 里不算数。若恰有一个，
+   同时给出 `forced_package_no`。
+3. **换签口径**：提交 `(tag, package)` 时，先算该临签在当前残图中的全部
+   可行伙伴：伙伴集合恰为 `{package}`（即**所有**完整对应都配成同一对）才
+   登记换签；`package` 不在可行集合 → `409 swap_pair_not_in_complete_matching`；
+   有多个可行伙伴 → `409 swap_pair_not_unanimous`（错误体带回
+   `possible_package_nos` 供柜员补线索）。
+
+**扣留生命周期**：开案时组内每个 `incident_packages.hold_state='detained'`
+（另有部分唯一索引保证同一件至多一个 active 扣留）；换签成功的那件置
+`released` 并记下 `swapped_tag_no/swap_seq/swapped_at`，扣留闸门随即放行；
+全部临签换完，`incidents.status=completed`。已换临签 `state=swapped`、
+候选清单冻结；换签行有 `UNIQUE(incident_no,tag_no)` 与
+`UNIQUE(incident_no,package_no)`，从数据层保证位置不可改写、不可重用。
+同一正式件号在旧案解扣后可被新案件再次纳入（新 `incident_no`、新临签编号），
+其 `incident_memberships` 保留全部案件历史。
+
+**入案资格**（开案事务内逐条校验，失败整案回滚）：件存在；`packages.status`
+为 `claimable` 或 `awaiting_confirmation`（仍在柜）；非 `signed`、无
+`active` 领件单（实物不在送件员手上）；当前没有 `detained` 案件行。
+请求侧还要求：件号全集不重复、临签编号批内不重复且全局不跨案复用、
+`len(package_nos)==len(tags)`、每张临签候选非空且不重复、候选全部属于
+本案件号全集。
+
+### 9.2 与既有办理流程的联动
+
+- **开案即取消旧预约**：事务内把组内全部 `booked` 预约置
+  `cancelled / cancel_kind=case_detention /
+  cancel_reason_code=water_label_incident_hold`，原因写明事故编号与受理
+  序号并写 `reservation_audit`；这些预约本就是求解任务，取消后当日计划自动
+  释放运力。`fixed/signed` 预约对应的件已不在柜，入案资格本身排除。
+  **旧预约永不恢复**；居民仍需上门要重新预约。
+- **三类派件入口加扣留闸门**（均在各自 `BEGIN IMMEDIATE` 事务内重读最新
+  扣留状态）：旧领件 `POST /api/packages/{no}/claim`、新建预约
+  `POST /api/reservations`、预约固定领件
+  `POST /api/reservations/{no}/claim` 命中扣留一律
+  `409 package_detained_by_incident`（错误体带 `incident_no`）；
+  签收 `POST /api/claims/{no}/sign` 也有防御性闸门。
+- **不拦截的办理**：`POST /api/versions` 门牌发布仍对在柜件重算去处
+  （被扣留件照常重算）；`POST /api/packages/{no}/confirm` 去处确认在扣留
+  期间照常受理并可把件从待确认转为可领——但确认只改去处，**不解扣**，
+  未换签前领取仍被闸门拒绝。
+- **换签后按届时规则继续**：换签不改 `packages.status/anchor_entrance_id`；
+  解扣件走原 `GET /api/packages/{no}` 的实时 resolution：唯一去处则可经
+  旧领件入口（或其预约，若之后重新预约）领取，签收三条件与代收现金规则
+  完全不变；多去处/缺口仍需先确认。原入柜、领退、签收、代收现金记录的
+  表与查询口径不变。
+- **并发与持久化**：开案、更正、换签与领件全部复用 `execute_write` 的
+  `operation_id` 幂等表、`event_log.seq` 与 `BEGIN IMMEDIATE` 串行写事务；
+  换签/更正/开案在锁内重算匹配，因此并发交错只有唯一提交顺序，且任何成功
+  派件对应的实物在提交当时必未被扣留。所有案件状态在
+  `incidents / incident_packages / incident_tags /
+  incident_candidate_revisions / incident_swaps / incident_audit` 六张表，
+  后端无内存态；重启后可继续未办完的案件（一键脚本第三阶段即演示）。
+
+### 9.3 开案报文
+
+`POST /api/incidents`（写操作必带 `operation_id`，沿用幂等/哈希/`seq` 约定）：
+
+```json
+{
+  "operation_id": "OP-CASE-WATER-20261206-01",
+  "incident_no": "AC-WATER-20261206-01",
+  "operator": "counter-林",
+  "note": "代收点面单进水事故：5 件面单损毁，实物留柜贴临签核对",
+  "package_nos": ["PKG-INC-A", "PKG-INC-B", "PKG-INC-C", "PKG-INC-D", "PKG-INC-E"],
+  "tags": [
+    {"tag_no": "LT-W-01", "candidate_package_nos": ["PKG-INC-A", "PKG-INC-B"],
+     "clue": "残签边缘可见 11/12 号段墨迹"},
+    {"tag_no": "LT-W-02", "candidate_package_nos": ["PKG-INC-A", "PKG-INC-B", "PKG-INC-C"],
+     "clue": "水损最重：残片同时露出 11、12、13 三个号段"},
+    {"tag_no": "LT-W-03", "candidate_package_nos": ["PKG-INC-A", "PKG-INC-B", "PKG-INC-D"],
+     "clue": "残签上有代收标签残角"},
+    {"tag_no": "LT-W-04", "candidate_package_nos": ["PKG-INC-B", "PKG-INC-D"],
+     "clue": "残签可见两位数字，疑似 12 或 14"},
+    {"tag_no": "LT-W-05", "candidate_package_nos": ["PKG-INC-E"],
+     "clue": "残存门牌『青梧巷16号』字迹尚可辨认"}
+  ]
+}
+```
+
+成功响应含 `incident`（完整案件视图）与 `cancelled_reservations`
+（本次取消的旧预约明细）。典型失败码：
+
+| HTTP | code | 含义 |
+|---|---|---|
+| 404 | `package_not_found` | 件号不存在 |
+| 409 | `incident_exists` | 事故编号已开案（换编号或用原 operation_id 重放） |
+| 409 | `incident_tag_reused` | 临签编号已用于其他案件 |
+| 409 | `package_signed_not_eligible` / `package_not_in_cabinet` / `package_has_active_claim` | 件已签收 / 在送件员手上 / 有有效领件单 |
+| 409 | `package_detained_by_another_incident` | 件正被其他案件扣留（带 `existing_incident_no`） |
+| 422 | `tag_package_count_mismatch` / `duplicate_case_package` / `duplicate_tag` / `duplicate_candidate_package` / `empty_candidate_list` | 数量不等或重复 |
+| 422 | `candidate_not_in_case_package_set` | 候选件号不在本案全集 |
+| 409 | `incident_no_complete_matching` | 候选图无完整一一对应，整案未写入（错误体带每张签的 `possible_package_nos`） |
+
+### 9.4 查询：案件当前候选 / 可行边 / 已完成换签；按件查扣留
+
+```bash
+B=http://127.0.0.1:8017
+
+# 案件详情（核心查询）：tags[].candidate_package_nos 是登记的原始清单，
+# tags[].possible_package_nos 才是「能出现在至少一种完整对应中」的件号。
+curl -s $B/api/incidents/AC-WATER-20261206-01 | python3 -m json.tool
+
+# 案件列表 / 按件反查 / 按状态过滤
+curl -s "$B/api/incidents?package_no=PKG-INC-C" | python3 -m json.tool
+curl -s "$B/api/incidents?status=active" | python3 -m json.tool
+
+# 按件查当前是否扣留、对应案件与全部案件组内位置历史
+curl -s $B/api/packages/PKG-INC-C/detention | python3 -m json.tool
+# 件详情里也内嵌 incident_detention（当前扣留摘要，null=未扣留）
+curl -s $B/api/packages/PKG-INC-C | python3 -c "import json,sys;print(json.load(sys.stdin)['incident_detention'])"
+```
+
+案件视图关键字段：`status`（`active|completed`）、`matching`
+（`complete_one_to_one / open_tag_count / detained_package_count /
+swapped_count`）、`packages[]`（每件 `hold_state`、`swapped_tag_no`、
+实时 `package_status`）、`tags[]`（`state`、原始候选、`possible_package_nos`、
+`forced_package_no`、已换回件号、`revisions[]` 候选版本）、`swaps[]`
+（含 `seq/operation_id/operator/at`）、`cancelled_reservations[]`、`audit[]`。
+
+上例在开案后查询，`LT-W-02` 的视图为：
+
+```json
+{
+  "tag_no": "LT-W-02",
+  "state": "open",
+  "candidate_package_nos": ["PKG-INC-A", "PKG-INC-B", "PKG-INC-C"],
+  "possible_package_nos": ["PKG-INC-C"],
+  "forced_package_no": "PKG-INC-C"
+}
+```
+
+### 9.5 成批更正候选清单
+
+`POST /api/incidents/{incident_no}/candidate-corrections` 整单替换每条
+指定临签的候选清单；只允许针对 `state=open` 的临签，每条 `reason` 必填
+（≥2 字，记明线索或更正原因），同一批内临签不得重复。服务端用更正后的
+全量候选（未在本批出现的临签沿用当前清单）连同既有换签重算完美匹配：
+
+```bash
+curl -s -X POST $B/api/incidents/AC-WATER-20261206-01/candidate-corrections \
+  -H 'Content-Type: application/json' -d '{
+  "operation_id": "OP-CORR-1",
+  "operator": "counter-林",
+  "corrections": [
+    {"tag_no": "LT-W-04", "candidate_package_nos": ["PKG-INC-D"],
+     "reason": "残签烘干后显出『14』片段，与 PKG-INC-D 纸单青梧巷14号一致"},
+    {"tag_no": "LT-W-03", "candidate_package_nos": ["PKG-INC-A", "PKG-INC-B"],
+     "reason": "代收标签残角排除 D，只余 A/B 号段"}
+  ]}' | python3 -m json.tool
+```
+
+失败码：`404 incident_tag_not_found`、`409
+tag_already_swapped_candidates_locked`（已换签不可更正）、`409
+correction_reuses_swapped_position`（新候选引用已被换签占据的件号位置）、
+`422 duplicate_correction_tag / correction_reason_required /
+candidate_not_in_case_package_set`、`409
+candidate_correction_no_complete_matching`（整批回滚；错误体带
+`proposed[].possible_package_nos`）。每次成功更正给该签追加一条
+`incident_candidate_revisions`（revision 递增，`seq` 为受理序号），
+响应带 `possible_after` 快照。
+
+### 9.6 换签：唯一一致才登记，成功即解扣
+
+```bash
+# 错误示范 1：T2→A 虽在原始候选里，但没有任何完整对应支持 -> 409
+curl -s -i -X POST $B/api/incidents/AC-WATER-20261206-01/swaps \
+  -H 'Content-Type: application/json' -d '{
+  "operation_id": "OP-SWAP-T2-A", "tag_no": "LT-W-02", "package_no": "PKG-INC-A"}'
+# HTTP/1.1 409；detail.code = swap_pair_not_in_complete_matching
+# detail.possible_package_nos = ["PKG-INC-C"]
+
+# 错误示范 2：T1→A 能出现在某些完整对应，但 A/B 两种对应并存 -> 409
+curl -s -i -X POST $B/api/incidents/AC-WATER-20261206-01/swaps \
+  -H 'Content-Type: application/json' -d '{
+  "operation_id": "OP-SWAP-T1-A", "tag_no": "LT-W-01", "package_no": "PKG-INC-A"}'
+# 409 swap_pair_not_unanimous；detail.possible_package_nos = ["PKG-INC-A","PKG-INC-B"]
+
+# 正确：所有完整对应都把 LT-W-02 与 PKG-INC-C 配成同一对 -> 200
+curl -s -X POST $B/api/incidents/AC-WATER-20261206-01/swaps \
+  -H 'Content-Type: application/json' -d '{
+  "operation_id": "OP-SWAP-T2-C", "tag_no": "LT-W-02", "package_no": "PKG-INC-C",
+  "note": "结合整组一一对应，C 是唯一可能件号"}' | python3 -m json.tool
+```
+
+成功响应含 `swap`（含全局受理 `seq`）、`released_package_no`、
+`case_completed` 与最新 `incident` 视图；同一临签再换（新 `operation_id`）
+返回 `409 tag_already_swapped`，同一件号位置再被其他临签使用返回
+`409 package_position_already_swapped`；同一 `operation_id` 原样重放仍走
+统一幂等通道返回首次结果（`X-Idempotent-Replay: true`）。
+
+解扣后该件立即按现有规则办理（无需案件侧再改状态）：
+
+```bash
+# C 的去处 E-WC 唯一 -> 阿禾领取，再扫 E-WC 签收（零元件无需现金/班次）
+curl -s -X POST $B/api/packages/PKG-INC-C/claim -H 'Content-Type: application/json' -d '{
+  "operation_id": "OP-CLAIM-C", "courier_id": "C-HE", "courier_name": "阿禾"}'
+CLM_C=<响应 claim.claim_no>
+curl -s -X POST $B/api/claims/$CLM_C/sign -H 'Content-Type: application/json' -d '{
+  "operation_id": "OP-SIGN-C", "scanned_entrance_id": "E-WC"}'
+```
+
+若解扣件的去处仍多候选/缺链路（例如本剧本的 E 曾被 E-WE 一拆二），
+领取会按原规则收到 `409 not_claimable`，须先
+`POST /api/packages/PKG-INC-E/confirm` 确认入口；若该件是代收件，签收仍
+按第 5 节带等额实收与本人未结班次。
+
+### 9.7 完整可复跑示例
+
+```bash
+# 一键（重置 data/incident_demo.db → 启动 8017 → 74 项剧本断言 →
+#       重启同一库 → 40 项 --verify 续办与新案件核对）
+bash scripts/run_incident_demo.sh
+
+# 或先自行启动后端，再分两阶段运行：
+DELIVERY_DB=data/incident_demo.db python -m uvicorn app.main:app --port 8017 &
+python scripts/incident_demo.py --base-url http://127.0.0.1:8017
+# 杀掉并重启同一数据库后：
+python scripts/incident_demo.py --base-url http://127.0.0.1:8017 --verify
+
+# 并发（自动起独立临时库后端，含 [E] 水损段落）：
+python scripts/concurrency_check.py --port 8012
+
+# 回归：
+python -m unittest tests.test_incident_flow -v
+```
+
+剧本使用的组合矩阵刻意让头条临签 `LT-W-02` 表面有 3 个候选而被整组唯一
+强制；运行输出会逐张打印候选矩阵、可行边推理、每次 409 回执与留柜件的
+拦截结果，可直接对照本节规则。
+

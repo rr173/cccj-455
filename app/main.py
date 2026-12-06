@@ -24,11 +24,14 @@ from fastapi.responses import JSONResponse
 from . import db, domain as D
 from . import cod as C
 from . import reservations as R
+from . import incidents as I
 from . import serializers as S
 from .domain import PublishError
 from .schemas import (
+    CandidateCorrectionIn,
     ClaimIn,
     ConfirmIn,
+    IncidentOpenIn,
     IntakeIn,
     PaymentIn,
     PublishIn,
@@ -41,6 +44,7 @@ from .schemas import (
     ShiftOpenIn,
     ShiftSealIn,
     SignIn,
+    TagSwapIn,
 )
 
 
@@ -52,8 +56,9 @@ async def lifespan(_app: FastAPI) -> Iterator[None]:
 
 app = FastAPI(
     title="街道门牌换牌 · 本地送件后端",
-    description="Python + FastAPI + SQLite；虚构门牌与件号；含代收现金交班结账与预约承诺/派件运力核算。",
-    version="1.2.0",
+    description="Python + FastAPI + SQLite；虚构门牌与件号；含代收现金交班结账、"
+    "预约承诺/派件运力核算与面单水损事故（临签换正式件号）身份核对案件。",
+    version="1.3.0",
     lifespan=lifespan,
 )
 
@@ -412,6 +417,8 @@ def do_claim(
     conn: sqlite3.Connection, package_no: str, body: ClaimIn
 ) -> dict[str, Any]:
     prow = S.get_package_or_404(conn, package_no)
+    # 水损案件扣留闸门：开案后整组件停止领取，只有换签解扣的件才能走到这里。
+    I.assert_not_detained(conn, package_no)
     active = conn.execute(
         "SELECT * FROM claims WHERE package_no=? AND status=?",
         (package_no, D.CLAIM_ACTIVE),
@@ -528,6 +535,9 @@ def do_sign(conn: sqlite3.Connection, claim_no: str, body: SignIn) -> dict[str, 
                 "message": f"领件单 {claim_no} 已登记实物退回并失效，不能再签收",
             },
         )
+
+    # 防御性扣留闸门：任何成功签收对应的实物在受理当时必须未被案件扣留。
+    I.assert_not_detained(conn, crow["package_no"])
 
     scanned = body.scanned_entrance_id.strip()
     # 条件 2：扫到的入口必须就是领件时确定的入口（仅换号时入口身份不变）。
@@ -1554,6 +1564,82 @@ def post_shift_seal(
         op_type="seal_shift",
         payload={"shift_id": shift_id, **body.model_dump()},
         handler=lambda c: do_seal_shift(c, shift_id, body),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 面单水损事故：开案 / 候选更正 / 换签 / 案件与按件扣留查询
+# ---------------------------------------------------------------------------
+
+@app.get("/api/incidents", tags=["incidents"])
+def list_incidents_route(
+    package_no: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    """案件列表；可按件号（该案全集含此件）或状态 active/completed 过滤。"""
+    return {"incidents": I.list_incidents(conn, package_no=package_no, status=status)}
+
+
+@app.get("/api/incidents/{incident_no}", tags=["incidents"])
+def get_incident_route(
+    incident_no: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    """案件详情：每组临签的当前候选与「可出现在完整对应中」的件号、
+    强制配对、候选更正留痕、已完成换签、开案取消的预约与审计序列。"""
+    inc = I.get_incident_or_404(conn, incident_no)
+    return I.incident_dict(conn, inc)
+
+
+@app.get("/api/packages/{package_no}/detention", tags=["incidents"])
+def get_package_detention_route(
+    package_no: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    """按件查当前是否扣留、对应案件，以及该件参与过的全部案件组内位置。"""
+    S.get_package_or_404(conn, package_no)
+    return I.package_incident_view(conn, package_no)
+
+
+@app.post("/api/incidents", tags=["incidents"])
+def post_open_incident(
+    body: IncidentOpenIn, conn: sqlite3.Connection = Depends(get_conn)
+):
+    return execute_write(
+        conn,
+        operation_id=body.operation_id,
+        op_type="open_incident",
+        payload=body.model_dump(),
+        handler=lambda c: I.open_incident(c, body),
+    )
+
+
+@app.post("/api/incidents/{incident_no}/candidate-corrections", tags=["incidents"])
+def post_correct_candidates(
+    incident_no: str,
+    body: CandidateCorrectionIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    return execute_write(
+        conn,
+        operation_id=body.operation_id,
+        op_type="correct_incident_candidates",
+        payload={"incident_no": incident_no, **body.model_dump()},
+        handler=lambda c: I.correct_candidates(c, incident_no, body),
+    )
+
+
+@app.post("/api/incidents/{incident_no}/swaps", tags=["incidents"])
+def post_swap_tag(
+    incident_no: str,
+    body: TagSwapIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    return execute_write(
+        conn,
+        operation_id=body.operation_id,
+        op_type="swap_incident_tag",
+        payload={"incident_no": incident_no, **body.model_dump()},
+        handler=lambda c: I.swap_tag(c, incident_no, body),
     )
 
 

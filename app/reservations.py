@@ -546,6 +546,10 @@ def create_reservation(conn: sqlite3.Connection, body: Any) -> dict[str, Any]:
     validate_window(body.window_start_min, body.window_end_min)
 
     prow = S_get_package_or_404(conn, body.package_no.strip())
+    # 水损案件扣留期间停止新建上门预约（开案已取消旧的未领取预约并释放运力）。
+    from . import incidents as INC
+
+    INC.assert_not_detained(conn, prow["package_no"])
     if prow["status"] == D.PKG_SIGNED:
         raise HTTPException(
             status_code=409,
@@ -845,6 +849,11 @@ def claim_reservation(conn: sqlite3.Connection, reservation_no: str, body: Any) 
         )
 
     prow = S_get_package_or_404(conn, rrow["package_no"])
+    # 并发兜底：即使预约在开案前已存在，固定领件发单前也必须确认实物当时未被扣留
+    # （开案事务通常已把 booked 预约取消；这里守住「成功派件必对应未扣留实物」）。
+    from . import incidents as INC
+
+    INC.assert_not_detained(conn, prow["package_no"])
     if prow["status"] == D.PKG_SIGNED:
         raise HTTPException(status_code=409, detail={"code": "package_signed", "message": "件已签收"})
     active = conn.execute(

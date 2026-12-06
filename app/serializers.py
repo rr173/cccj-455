@@ -130,6 +130,20 @@ def package_dict(conn: sqlite3.Connection, p: sqlite3.Row) -> dict[str, Any]:
     ).fetchall()
     reservations = [R.reservation_dict(conn, r) for r in reservation_rows]
 
+    # 水损案件当前扣留状态（null = 未被任何案件扣留）；完整案件参与历史见
+    # GET /api/packages/{package_no}/detention。
+    from . import incidents as INC
+
+    detention = INC.current_detention(conn, p["package_no"])
+    incident_detention = None
+    if detention is not None:
+        incident_detention = {
+            "incident_no": detention["incident_no"],
+            "incident_status": detention["incident_status"],
+            "opened_at": detention["opened_at"],
+            "note": detention["incident_note"],
+        }
+
     return {
         "package_no": p["package_no"],
         "paper_number": p["paper_number"],
@@ -141,6 +155,7 @@ def package_dict(conn: sqlite3.Connection, p: sqlite3.Row) -> dict[str, Any]:
         "cod_amount_cents": p["cod_amount_cents"],
         "cod_voucher": cod_voucher,
         "reservations": reservations,
+        "incident_detention": incident_detention,
         "created_at": p["created_at"],
         "updated_at": p["updated_at"],
         "origins": origins,
