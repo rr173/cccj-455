@@ -212,6 +212,94 @@ CREATE TABLE IF NOT EXISTS cod_ledger (
 CREATE INDEX IF NOT EXISTS idx_ledger_courier_seq ON cod_ledger(courier_id, seq);
 CREATE INDEX IF NOT EXISTS idx_ledger_voucher ON cod_ledger(voucher_no, seq);
 
+-- ---------------------------------------------------------------------------
+-- 预约承诺与派件安排（按服务日）
+-- ---------------------------------------------------------------------------
+
+-- 服务日状态：该日首张预约成功受理后 config_frozen=1，
+-- 当日的出勤日程与路程登记随即固定，不再允许调整。
+CREATE TABLE IF NOT EXISTS service_days (
+    service_date           TEXT PRIMARY KEY,            -- YYYY-MM-DD
+    config_frozen          INTEGER NOT NULL DEFAULT 0,  -- 0=首张预约前可调整；1=已固定
+    first_reservation_no   TEXT,
+    first_reservation_seq  INTEGER,
+    frozen_at              TEXT
+);
+
+-- 柜台按服务日登记的送件员出勤段：同一天每名送件员恰好一段
+-- （PRIMARY KEY (service_date, courier_id) 保证）。
+-- 时刻为当天从零点起的整数分钟，不跨日；出发/返回可以是不同柜台地点。
+CREATE TABLE IF NOT EXISTS service_courier_schedules (
+    service_date        TEXT NOT NULL,
+    courier_id          TEXT NOT NULL,
+    courier_name        TEXT NOT NULL,
+    start_min           INTEGER NOT NULL,              -- 出勤起点（含）
+    end_min             INTEGER NOT NULL,              -- 出勤结束（返回不得晚于此时刻）
+    depart_counter_id   TEXT NOT NULL,                  -- 出发柜台地点节点
+    return_counter_id   TEXT NOT NULL,                 -- 返回柜台地点节点
+    operator            TEXT,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (service_date, courier_id)
+);
+
+-- 有向路程表：(服务日, 起点节点, 终点节点) -> 非负整数分钟。
+-- 节点 = 实体入口编号或柜台地点编号；允许 A->B 与 B->A 分钟不同。
+CREATE TABLE IF NOT EXISTS travel_times (
+    service_date  TEXT NOT NULL,
+    from_node     TEXT NOT NULL,
+    to_node       TEXT NOT NULL,
+    minutes       INTEGER NOT NULL CHECK (minutes >= 0),
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (service_date, from_node, to_node)
+);
+
+-- 预约记录：一件至多一张有效预约（应用层 + 状态约定保证）。
+--   booked    承诺已成立、尚未领走（可由求解器重新分配送件员/改变时刻）；
+--   fixed     送件员已按本人+具体起始分钟领取，安排硬固定，关联 claims.claim_no；
+--   signed    已签收：占用的十分钟与固定路线入口永久保留供当日其余预约排程；
+--   cancelled 已取消（柜员取消 / 领取后退回 / 门牌版使入口失去唯一去处）。
+CREATE TABLE IF NOT EXISTS reservations (
+    reservation_no          TEXT PRIMARY KEY,          -- RSV-xxxxxxxxxxxx
+    package_no              TEXT NOT NULL REFERENCES packages(package_no),
+    service_date            TEXT NOT NULL,             -- 服务日 YYYY-MM-DD
+    entrance_id             TEXT NOT NULL,             -- 承诺时唯一可送达的实体入口（固定路线入口）
+    window_start_min        INTEGER NOT NULL,          -- 居民接受上门范围起点（分钟）
+    window_end_min          INTEGER NOT NULL,           -- 范围终点；10 分钟办理须完整落入
+    status                  TEXT NOT NULL,             -- booked|fixed|signed|cancelled
+    cancel_kind             TEXT,                      -- clerk|returned|address_changed
+    cancel_reason_code      TEXT,
+    cancel_reason           TEXT,
+    cancelled_at            TEXT,
+    claim_no                TEXT,                      -- 固定后发出的领件单
+    fixed_courier_id        TEXT,                      -- 固定送件员
+    fixed_courier_name      TEXT,
+    fixed_start_min         INTEGER,                   -- 固定的具体上门起始分钟
+    fixed_at                TEXT,
+    address_status          TEXT NOT NULL DEFAULT 'ok', -- ok|lost（门牌版后原入口是否仍唯一）
+    address_reason_code     TEXT,
+    address_reason          TEXT,
+    address_checked_version INTEGER,
+    address_notice_at       TEXT,
+    signed_at               TEXT,
+    operator                TEXT,
+    created_at              TEXT NOT NULL,
+    updated_at              TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reservations_date_status ON reservations(service_date, status);
+CREATE INDEX IF NOT EXISTS idx_reservations_package ON reservations(package_no);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_reservation_claim
+    ON reservations(claim_no) WHERE claim_no IS NOT NULL;
+
+-- 预约状态流转留痕（创建/固定/签收/取消/门牌失效提示）。
+CREATE TABLE IF NOT EXISTS reservation_audit (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_no  TEXT NOT NULL,
+    at              TEXT NOT NULL,
+    op              TEXT NOT NULL,
+    detail_json     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_resv_audit_res ON reservation_audit(reservation_no, id);
+
 CREATE TABLE IF NOT EXISTS write_ops (
     operation_id    TEXT PRIMARY KEY,
     op_type         TEXT NOT NULL,

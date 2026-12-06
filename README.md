@@ -18,6 +18,14 @@
   可核销旧班留下的欠款；记错的缴款可在该送件员任一未结班次**全笔冲正一次**
   （允许冲正前班缴款），按原明细恢复各件欠款；交班单封存后始终显示当时的账，
   现账则逐件标注当前欠款与冲正发生班次，可带欠交班、下一班接着追缴；
+- **预约承诺与派件安排**：按服务日登记每人一段出勤（起止分钟、出发/返回柜台）
+  与入口/柜台间的有向整数分钟路程（往返可不同）；只为「唯一可送达、在柜、
+  未签收」的件受理带居民时间窗的预约，受理时在同一事务内求解「当天全部已承诺
+  件 + 新件」的可履行派程（10 分钟上门、同员不并行、可等待、出勤结束前返回），
+  不能保证全部履行就拒绝新承诺且不动旧约；未领走的预约可换人/换时刻重排，
+  领件时必须同时固定本人与具体上门分钟并再次通过全局复核才发领件单；
+  签收保留所占用的十分钟与固定路线入口，退回即解除固定并取消预约，
+  门牌版使入口失去唯一去处时自动取消未领预约、保留已领/已签收占用；
 - 所有写操作支持 `operation_id` 幂等重放；并发受理按 SQLite 写事务排成
   可解释的顺序；重启后全部状态可查。
 
@@ -35,17 +43,22 @@
 │   ├── db.py              # SQLite schema、每请求连接、初始化（DELIVERY_DB 切换库）
 │   ├── domain.py          # 版本校验、接替图追踪、去处判定、发布后在柜件重算
 │   ├── cod.py             # 代收现金：班次/凭据/缴款/冲正、流水账本与交班单
+│   ├── scheduling.py      # 预约运力求解器：有向路程 + 10 分钟上门 + 固定任务回溯排程
+│   ├── reservations.py    # 预约配置/受理/固定领件/取消、签收退回挂钩、门牌版联动
 │   ├── schemas.py         # Pydantic 请求模型（所有写请求必带 operation_id）
 │   └── serializers.py     # 行 -> API 字典（附带实时 resolution / 签收可签性）
 ├── scripts/
 │   ├── demo.py            # 可复跑剧本（纯标准库 HTTP 客户端）+ --verify 重启核对
 │   ├── cod_demo.py        # 代收交班剧本：跨件缴款在下一班被冲正 + 重启核对
+│   ├── reservation_demo.py# 预约剧本：换人接第二张 + 挤兑领件被拒 + 门牌联动 + --verify
 │   ├── run_demo.sh        # 一键：重置库 → 启动 → 剧本 → 重启 → 持久化核对
 │   ├── run_cod_demo.sh    # 代收交班一键剧本（独立库 data/cod_demo.db）
+│   ├── run_reservation_demo.sh  # 预约一键剧本（独立库 data/reservation_demo.db）
 │   └── concurrency_check.py  # 争领竞争 / 同编号并发幂等 / 发布×签收 / 代收缴款×封账交错
 ├── tests/
 │   ├── test_flow.py       # 9 组 unittest，门牌/领退/签收核心规则（TestClient + 临时库）
-│   └── test_cod_flow.py   # 13 组 unittest，代收签收/缴款/冲正/封账/交班单规则
+│   ├── test_cod_flow.py   # 13 组 unittest，代收签收/缴款/冲正/封账/交班单规则
+│   └── test_reservation_flow.py  # 21 组 unittest，预约承诺/求解/固定领件/取消/门牌联动/并发
 ├── requirements.txt       # fastapi / uvicorn / pydantic
 ├── requirements-dev.txt    # 测试用 httpx（FastAPI TestClient 依赖）
 └── README.md
@@ -144,11 +157,50 @@ PORT=8014 PYTHON=/path/to/venv/bin/python bash scripts/run_cod_demo.sh
 接手欠款、本班代收/缴款/冲正与交出欠款，封存旧单始终保留被冲正的原缴款，
 现账则按原明细恢复逐件欠款并标注冲正发生班次。
 
+预约承诺与派件安排一键示例（独立库 `data/reservation_demo.db`，端口 8015，
+含重启核对；完整 HTTP 规则与 curl 见第 8 节）：
+
+```bash
+bash scripts/run_reservation_demo.sh
+# 或指定端口/解释器：
+PORT=8016 PYTHON=/path/to/venv/bin/python bash scripts/run_reservation_demo.sh
+```
+
+剧本（**50 项断言** + 重启后 **20 项**）用三个服务日演示题目要求的两个核心故事
+与门牌联动：
+
+- **故事 A（换人才能接第二张）**：`2026-12-06` 的 R1（E-A，窗口 10:00–10:40）
+  单独承诺时计划为阿岭 10:00；窄窗口 R2（E-B，10:00–10:20）加入后，同一人串联
+  在路程与窗口下不可行，求解器把**已承诺的 R1 改派阿禾 10:00**、R2 由阿岭 10:00
+  办理，两张承诺同时成立；
+- **故事 B（单件合规却挤掉其他承诺的领件被拒）**：`2026-12-07` 三张预约的
+  可行计划为阿岭做 Q1@10:00、阿禾 Q2@10:00→Q3(E-C)@10:25；把 Q3 钉给阿岭
+  10:20 对单件完全合规，但全局复核失败，接口返回 `409
+  scheduled_claim_displaces_commitments` 且不发单、不改状态；改用计划中的
+  阿禾 10:25 钉选则成功，扫码签收后 Q3 的十分钟固定占用仍保留在派程中；
+- **场景 C（门牌版联动）**：`2026-12-08` 的 E-D 在 v2 一拆二，未领预约被自动
+  取消（`cancel_kind=address_changed`）并释放，件转为待确认；其他日期身份未变
+  的预约不受影响；
+- 第三阶段用同一库重启并 `--verify` 核对全部状态、冻结标志、固定安排与事件序列。
+
+单独运行剧本（后端已在任意地址启动时）：
+
+```bash
+python scripts/reservation_demo.py --base-url http://127.0.0.1:8015
+python scripts/reservation_demo.py --base-url http://127.0.0.1:8015 --verify
+```
+
 规则回归测试：
 
 ```bash
 python -m unittest discover -s tests -v
+# 仅预约模块：
+python -m unittest tests.test_reservation_flow -v
 ```
+
+当前共 **43 组用例**全部通过：门牌侧 9 组、代收侧 13 组、预约侧 21 组
+（含 8 线程争同一件预约、8 线程争同一张预约的固定领件、两件运力竞争的
+并发承诺各恰好一个赢家，以及求解器有向路程/等待/固定保留的纯单元测试）。
 
 ---
 
@@ -194,6 +246,19 @@ python -m unittest discover -s tests -v
 | GET | `/api/cod/vouchers?courier_id=&outstanding_only=` | 代收凭据列表 |
 | GET | `/api/cod/vouchers/{voucher_no}` | 单张代收凭据（含当前欠款） |
 | GET | `/api/cod/payments/{payment_no}` | 单笔缴款明细（含是否已被冲正） |
+| GET | `/api/service-days` | 全部服务日配置摘要（出勤/路程/冻结/预约计数） |
+| GET | `/api/service-days/{date}` | 某日配置（送件员出勤段、有向路程、冻结状态）+ 当前可行派程 |
+| GET | `/api/service-days/{date}/plan` | 柜员查询具体可行派送计划：每人各件顺序与上门起止分钟 |
+| POST | `/api/service-days/{date}/config` | 整批登记/替换当日出勤日程与有向路程（首张预约受理前可改，之后 409 冻结） |
+| POST | `/api/reservations` | 受理预约承诺（同事务求解全部已承诺+新件；不能履行则 409 拒绝） |
+| GET | `/api/reservations?service_date=&package_no=&status=` | 预约列表 |
+| GET | `/api/reservations/{reservation_no}` | 预约详情（窗口、状态、固定人/时刻、领件单、审计留痕） |
+| POST | `/api/reservations/{reservation_no}/cancel` | 柜员取消尚未领走（booked）的预约 |
+| POST | `/api/reservations/{reservation_no}/claim` | 预约件固定领件：必带本人 courier_id 与具体 start_min，全局复核通过才发领件单 |
+
+> 预约状态机与运力规则见第 8 节。预约件**不能**走 `POST /api/packages/{package_no}/claim`
+> 旧入口（返回 `409 package_has_reservation_use_scheduled_claim`）；未预约件仍按原方式
+> 领退签收，且不参与预约运力核算。
 
 件状态机：
 
@@ -531,17 +596,267 @@ curl -s -X POST $B/api/cod/reversals -H 'Content-Type: application/json' -d "{
 
 ## 7. 已验证的检查清单
 
-- `python -m unittest discover -s tests`：22 组用例全部通过——门牌侧 9 组
+- `python -m unittest discover -s tests`：**43 组用例全部通过**——门牌侧 9 组
   （版内双射、基线冲突、整批回滚、撤除编号不可复用、接替入口有效性、
   旧号复用候选冻结、分拆全流程、死路/缺原入口、候选外确认拒绝、合并旧单
   拦截、换号交换身份连续签收、幂等重放/篡改拒绝、重启持久化），代收侧 13 组
   （零元件免班次、等额实收与本人班次校验、失败签收/退回无凭据、已封班次
   拒签、单送件员单未结班、部分/跨件缴款与超缴/总额/重复凭据拦截、跨送件员
   拒付、同班/跨班冲正恢复欠款且快照不变、封账校验值乐观核对、交班单会计
-  恒等式、代收写操作幂等）。
+  恒等式、代收写操作幂等），预约侧 21 组（配置登记/冻结/校验、预约资格与
+  重复拦截、缺路程拒绝、故事 A 换人重排、故事 B 坏钉选拒绝与合规钉选成功、
+  旧领件入口拦截、窗口/出勤校验、柜员取消/退回释放/重约、签收保留占用、
+  门牌分拆取消未领并保留在途与已签占用、纯换号有效、幂等重放、3 组并发
+  竞争、求解器有向路程/等待/缺腿/固定保留单测）。
 - `bash scripts/run_demo.sh`：门牌剧本 40 项 + 重启核对 15 项断言全部通过。
 - `bash scripts/run_cod_demo.sh`：代收交班剧本 66 项 + 重启核对 8 项断言
   全部通过，含「跨件缴款在下一班被冲正」时两班交班单与逐件余额的记账对照。
+- `bash scripts/run_reservation_demo.sh`：预约剧本 50 项 + 重启核对 20 项
+  断言全部通过，含「R1 换人接 R2」「挤掉其他承诺的领件被拒」「门牌分拆
+  自动取消」与重启后固定安排/计划一致性。
 - `python scripts/concurrency_check.py`：争领唯一赢家、同编号幂等、
   10 轮门牌交错可解释，以及代收并发缴款超缴拦截、同编号并发只核销一次、
-  5 轮封账×签收交错两种结局均可解释。
+  5 轮封账×签收交错两种结局均可解释。预约并发另由
+  `tests/test_reservation_flow.py` 的 3 组线程用例覆盖（同件并发预约唯一
+  受理、同预约并发固定领件唯一成功、运力竞争下两个新承诺恰好一成一拒）。
+
+---
+
+## 8. 预约承诺与派件安排（按服务日的运力核算）
+
+### 8.1 业务口径与状态
+
+柜台按**服务日**（`YYYY-MM-DD`，与系统时钟无关；日程只按约定分钟排）组织：
+
+- 每个服务日登记可出勤送件员，每人**当天恰好一段**出勤：
+  `start_min/end_min` 是当天从零点起的整数分钟（合法 `[0,1440]`，起点早于
+  终点、不跨日），以及**出发柜台** `depart_counter_id` 与**返回柜台**
+  `return_counter_id`（可以不同）。
+- 登记节点之间的**有向**路程 `travels[]{from_node,to_node,minutes}`：节点是
+  实体入口编号（与门牌表 `entrance_id` 同一套身份）或柜台地点编号；
+  `minutes` 为非负整数分钟；`A→B` 与 `B→A` 分别登记、可以不等。
+- 每次上门固定停留 **10 分钟**；一名送件员同一时刻只办一件；允许在途/门口
+  等待（早到不违规）。
+- 居民给的上门时间范围 `[window_start_min, window_end_min]` 内，10 分钟
+  办理必须**完整落入**：实际起始分钟 `t` 满足
+  `window_start ≤ t` 且 `t + 10 ≤ window_end`（故范围长度至少 10 分钟）。
+
+预约记录（`reservations`）状态机：
+
+```
+                 POST /api/reservations（全局可行性求解通过）
+  (无) ───────────────────────────────────────────────► booked（承诺成立，未领走）
+                                                          │
+            POST /reservations/{no}/claim（本人+start_min，再次全局复核通过）
+                                                          ▼
+                                                        fixed（已发领件单，人/时刻/入口硬固定）
+                                          │                              │
+                    原领件单 /sign 成功   │                              │ 原领件单 /return
+                                          ▼                              ▼
+                                       signed（终态；10 分钟占用与      cancelled(returned)
+                                       固定入口永久保留在当日派程）      （固定解除、占用释放）
+  booked ── 柜员 /cancel ──────────────────────────────► cancelled(clerk)
+  booked ── 门牌版发布使原入口失去唯一去处 ────────────► cancelled(address_changed)
+  fixed  ── 门牌版发布使原入口失去唯一去处：不改状态，address_status=lost，
+             手中实物仍按原领件单签收三条件判定（通常需 /return），
+             退回前固定十分钟时段继续保留、不得再承诺给别人
+  signed ── 门牌版变化不释放占用（终态）
+```
+
+**承诺成立 = 当天所有有效预约（booked 柔性 + fixed/signed 硬固定）连同新件，
+存在一套合规派程**：每人从自己的出发柜台在出勤起点出发，按路线顺序完成各件
+（含 10 分钟停留与有向路程），并在 `end_min` 前回到返回柜台。求解器
+（`app/scheduling.py`）对小规模实例做精确回溯：柔性任务先分配送件员，再枚举
+每人任务顺序，按最早可行时刻增量校验；多种合规计划时任取一种（确定性优先按
+窗口宽度、窗口起点、入口、件号排序）。
+
+**冻结**：某服务日**首张预约成功受理**后，`service_days.config_frozen=1`，
+当日出勤日程与路程整批调整接口返回 `409 service_config_frozen`（即使预约后来
+全部取消也不解冻——冻结点是「首次受理」这一事实）。首张预约被拒绝则不冻结。
+
+### 8.2 配置登记报文
+
+`POST /api/service-days/{service_date}/config`（整批替换该日配置；写操作必带
+`operation_id`，沿用幂等/哈希/`seq` 约定）：
+
+```bash
+B=http://127.0.0.1:8000
+curl -s -X POST $B/api/service-days/2026-12-06/config \
+  -H 'Content-Type: application/json' -d '{
+  "operation_id": "OP-CFG-20261206",
+  "operator": "counter-林",
+  "couriers": [
+    {"courier_id":"C-LING","courier_name":"阿岭","start_min":540,"end_min":720,
+     "depart_counter_id":"CTR-MAIN","return_counter_id":"CTR-MAIN"},
+    {"courier_id":"C-HE","courier_name":"阿禾","start_min":540,"end_min":720,
+     "depart_counter_id":"CTR-MAIN","return_counter_id":"CTR-MAIN"}
+  ],
+  "travels": [
+    {"from_node":"CTR-MAIN","to_node":"E-A","minutes":15},
+    {"from_node":"E-A","to_node":"CTR-MAIN","minutes":12},
+    {"from_node":"CTR-MAIN","to_node":"E-B","minutes":40},
+    {"from_node":"E-B","to_node":"CTR-MAIN","minutes":40},
+    {"from_node":"E-A","to_node":"E-B","minutes":25},
+    {"from_node":"E-B","to_node":"E-A","minutes":25}
+  ]
+}' | python3 -m json.tool
+```
+
+校验失败码：`bad_service_date`(422)、`bad_attendance_window`(422)、
+`duplicate_courier_schedule`(422)（同日每人仅一段）、`blank_config_field`(422)、
+`duplicate_travel_leg`(422)、`self_travel_not_allowed`(422)、
+`negative_travel`(422)。配置查询：`GET /api/service-days/2026-12-06`
+（含配置、冻结信息、预约计数与当前计划）或 `GET /api/service-days`。
+
+### 8.3 受理预约与查询可行计划
+
+只有**当前沿既有门牌追踪唯一可送达、`packages.status=claimable`（在柜）且未
+签收**的件可约；多去处/缺去处（`awaiting_confirmation`）、在途（`claimed`）、
+已签收均拒绝。同件至多一张有效预约（booked/fixed/signed 任一存在即
+`409 reservation_already_exists`；取消后可重新办理）。
+
+```bash
+# 居民接受 10:00–10:40（分钟 600–640）
+curl -s -X POST $B/api/reservations -H 'Content-Type: application/json' -d '{
+  "operation_id":"OP-RSV-RA",
+  "operator":"counter-林",
+  "package_no":"PKG-RA",
+  "service_date":"2026-12-06",
+  "window_start_min":600,
+  "window_end_min":640
+}' | python3 -m json.tool
+```
+
+成功响应含 `reservation`（`RSV-...`、`status=booked`、固定路线入口
+`entrance_id=E-A`）与 `plan`（求解器给出的一种合规派程）。失败：
+
+- `409 reservation_entrance_not_unique` /
+  `reservation_package_awaiting_confirmation`：入口不唯一或缺链路；
+- `409 package_signed` / `package_not_in_cabinet`：件不在可约状态；
+- `409 service_schedule_missing`：当日未登记出勤员；
+- `409 reservation_route_not_registered`：所需有向路程未登记（错误体带
+  `missing_travel_pairs` / `unregistered_possible_legs`），该件当天不可约；
+- `409 reservation_capacity_unavailable`：全部已承诺件连同新件无法一起履行
+  （错误体带 `solver_reason` 与 `existing_plan`，旧预约与既有安排原样保留）。
+
+柜员随时查询**具体可行派送计划**（每人顺序、每件上门起止分钟/时钟、到达、
+等待、腿程、返回时刻与余量）：
+
+```bash
+curl -s $B/api/service-days/2026-12-06/plan | python3 -m json.tool
+curl -s "$B/api/reservations?service_date=2026-12-06" | python3 -m json.tool
+curl -s $B/api/reservations/RSV-XXXXXXXXXXXX | python3 -m json.tool
+```
+
+计划中每个 stop 的 `kind` 为 `flex`（未领走、可重排）或 `fixed`
+（已固定/已签收保留）；`visit_start_min/visit_end_min` 即上门十分钟。
+
+### 8.4 两个必演故事的 curl 骨架（完整可跑版见 scripts/reservation_demo.py）
+
+**故事 A：一张已承诺预约换人，才能接下另一张。** 数据口径同 8.2（阿岭/阿禾
+均 09:00–12:00；E-A 距柜台 15/12 分，E-B 距柜台 40 分，A↔B 25 分）：
+
+```bash
+# R1：E-A，窗口 600–640 -> 首计划 R1 = 阿岭 10:00
+curl -s -X POST $B/api/reservations -H 'Content-Type: application/json' -d '{
+  "operation_id":"OP-RSV-R1","package_no":"PKG-RA","service_date":"2026-12-06",
+  "window_start_min":600,"window_end_min":640}'
+
+# R2：E-B，窄窗口 600–620 -> 同一人串联时第二件最早 10:35 开始，
+# 超出 R2 窗口（起始须 ≤10:10）；全局重排后：R1 改派阿禾 10:00，R2 阿岭 10:00
+curl -s -X POST $B/api/reservations -H 'Content-Type: application/json' -d '{
+  "operation_id":"OP-RSV-R2","package_no":"PKG-RB","service_date":"2026-12-06",
+  "window_start_min":600,"window_end_min":620}'
+curl -s $B/api/service-days/2026-12-06/plan | python3 -m json.tool
+```
+
+**故事 B：单件合规、却挤掉其他承诺的领件被拒。** 服务日 `2026-12-07` 有
+Q1=E-A、Q2=E-B、Q3=E-C 三张窗口均为 600–640 的预约（路程矩阵见
+`scripts/reservation_demo.py` 的 `TRAVELS`）；可行计划为阿岭 Q1@10:00、
+阿禾 Q2@10:00 → Q3@10:25。
+
+```bash
+Q3=RSV-<PKG-Q3 的预约号，从 GET /api/reservations?service_date=2026-12-07 取>
+
+# 坏钉选：Q3 固定给阿岭 10:20。单件看：窗口 10:00–10:40 容得下，
+# 柜台->E-C 55 分、09:55 即到；但全局复核会把 Q1/Q2 挤爆 -> 409：
+curl -s -i -X POST $B/api/reservations/$Q3/claim -H 'Content-Type: application/json' -d '{
+  "operation_id":"OP-RCLM-BAD","courier_id":"C-LING","courier_name":"阿岭","start_min":620}'
+# HTTP/1.1 409；detail.code = scheduled_claim_displaces_commitments
+# detail.current_plan 给出当前可行计划与可改选的分钟。
+
+# 合规钉选（取计划中 Q3 的 stop：阿禾 625）-> 200，返回 claim 与固定后计划：
+curl -s -X POST $B/api/reservations/$Q3/claim -H 'Content-Type: application/json' -d '{
+  "operation_id":"OP-RCLM-GOOD","courier_id":"C-HE","courier_name":"阿禾","start_min":625}'
+CLAIM=<响应 claim.claim_no，形如 CLM-XXXXXXXXXXXX>
+
+# 签收仍走原入口扫码与代收规则（零元件无需现金/班次）：
+curl -s -X POST $B/api/claims/$CLAIM/sign -H 'Content-Type: application/json' -d '{
+  "operation_id":"OP-SIGN-Q3","scanned_entrance_id":"E-C"}'
+# 响应 reservation.status=signed；GET /api/service-days/2026-12-07/plan
+# 中 Q3 仍是 kind=fixed、10:25–10:35 的占用。
+```
+
+固定领件的服务端校验顺序：预约存在且 `booked` → `start_min` 完整落在居民
+窗口（否则 422 `fixed_start_outside_window`）→ 送件员当日有出勤段
+（409 `courier_not_on_duty`）且时刻在其出勤区间（422
+`fixed_start_outside_shift`）→ 件在柜且无有效领件单、预约入口当前仍是唯一
+去处 → **把该件以 `(本人, start_min)` 作为硬固定任务加入，对当日全部有效
+预约重新求解**；只有剩余集合仍可一起履行才在同一事务内创建 `claims` 领件单
+（入口=预约固定路线入口，记录领取时门牌/版本）、置件 `claimed`、预约
+`fixed` 并写审计；否则 409 `scheduled_claim_displaces_commitments` 且事务
+回滚，不产生领件单、不改预约/件状态。
+
+### 8.5 取消、退回与旧入口
+
+- 柜员取消**尚未领走**的预约：`POST /api/reservations/{no}/cancel`
+  （body 带 `operation_id`、可选 `reason`）→ `cancelled/clerk`，占用立即
+  释放，计划重算；对已 `fixed` 的预约调用返回 409 `reservation_already_fixed`
+  并引导走原领件单退回；重复取消 409 `reservation_already_cancelled`。
+- 预约件领取后**实物退回**仍走既有
+  `POST /api/claims/{claim_no}/return`（原因照填）。系统在同一事务内把关联
+  预约置为 `cancelled/returned`、解除人/时刻固定、释放该十分钟；件按原领件
+  入口重算去处并回到柜中（可能变为待确认）。居民若仍需上门须**重新办理
+  预约**；退回后该件不再有有效预约，旧领件入口恢复可用。
+- 已签收继续走 `POST /api/claims/{claim_no}/sign` 的原三条件与代收现金校验
+  （第 4.5、5 节不变）；签收成功把预约置 `signed`，其固定十分钟与路线入口
+  作为硬占用保留在当日计划中。代收预约件的签收同样必须带等额实收与本人未结
+  班次，现金事实与预约/派程互不误改。
+- 未预约件全程走旧 `/api/packages/{no}/claim` 等原流程，**不进入**预约运力
+  核算；预约件走旧入口一律 409
+  `package_has_reservation_use_scheduled_claim`。
+
+### 8.6 门牌版发布联动
+
+`POST /api/versions` 成功事务内，除既有在柜件重算外，还对所有
+`booked/fixed` 预约逐条从其**固定路线入口**沿当前全部接替关系判定：
+
+- 该入口仍是「唯一可送达终点且身份相同」（入口 id 不变；纯换门牌文字也算）：
+  预约继续有效，发布回执 `reservation_invalidations=[]`；
+- 失去条件且为 `booked`：预约置 `cancelled/address_changed`，原因写入
+  `cancel_reason` 与 `reservation_audit`，未领占用立即释放；发布响应
+  `reservation_invalidations[].action=cancelled_commitment_released`；
+- 失去条件但为 `fixed`（实物在送件员手上、领件单仍 active）：预约状态保持
+  `fixed`、`address_status=lost` 并留痕，原固定人/时刻/入口继续作为硬任务
+  占据派程（`action=fixed_arrangement_retained_until_return`）；之后旧单签收
+  仍按原规则收到 `sign_destination_changed`/`scan_entrance_mismatch`，
+  退回时按 8.5 取消预约；
+- `signed` 预约不重估、占用永不释放。
+
+拒绝/取消/退回/发布联动都只改各自聚合：不会误改其他件的预约、领件单或
+代收现金事实；所有新写操作与既有写操作共用 `write_ops` 幂等表、
+`event_log.seq` 受理序号与 `BEGIN IMMEDIATE` 串行写事务。
+
+### 8.7 并发与持久化
+
+- 配置登记、预约受理、取消、固定领件全部经 `execute_write` 在
+  `BEGIN IMMEDIATE` 事务内完成；求解读的是本事务内的最新已提交状态，写锁把
+  并发受理排成唯一顺序，因此「并发预约与领取也要守住已受理承诺」由
+  「串行提交 + 每次全量复核」保证。`tests/test_reservation_flow.py` 的线程
+  用例实测：8 线程同件并发预约恰好 1 张成功、7 张
+  `reservation_already_exists`；8 线程同预约并发固定领件恰好 1 张发单、
+  7 张 `reservation_already_fixed`；两件运力竞争的并发新承诺恰好一成一拒。
+- 全部状态在 SQLite（`service_days / service_courier_schedules /
+  travel_times / reservations / reservation_audit`），后端无内存态；
+  `scripts/run_reservation_demo.sh` 的重启核对验证同一库文件重启后预约状态、
+  固定人/分钟、冻结标志与计划一致性。

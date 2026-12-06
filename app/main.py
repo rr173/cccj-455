@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 
 from . import db, domain as D
 from . import cod as C
+from . import reservations as R
 from . import serializers as S
 from .domain import PublishError
 from .schemas import (
@@ -32,7 +33,11 @@ from .schemas import (
     PaymentIn,
     PublishIn,
     ReversalIn,
+    ReservationCancelIn,
+    ReservationClaimIn,
+    ReservationCreateIn,
     ReturnIn,
+    ServiceConfigIn,
     ShiftOpenIn,
     ShiftSealIn,
     SignIn,
@@ -47,8 +52,8 @@ async def lifespan(_app: FastAPI) -> Iterator[None]:
 
 app = FastAPI(
     title="街道门牌换牌 · 本地送件后端",
-    description="Python + FastAPI + SQLite；虚构门牌与件号；含代收现金交班结账。",
-    version="1.1.0",
+    description="Python + FastAPI + SQLite；虚构门牌与件号；含代收现金交班结账与预约承诺/派件运力核算。",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
@@ -208,16 +213,20 @@ def do_publish(conn: sqlite3.Connection, body: PublishIn) -> dict[str, Any]:
             )
 
     recompute = D.recompute_cabinet_packages(conn, now)
+    # 门牌版联动预约：入口失去唯一去处的未领预约取消并释放；已领取的固定时段保留。
+    reservation_invalidations = R.on_version_published(conn, now, new_num)
     return {
         "current_version": new_num,
         "version": S.version_summary(conn, new_num),
         "package_status_recompute": recompute,
+        "reservation_invalidations": reservation_invalidations,
         "event_detail": {
             "op": "publish_version",
             "version_num": new_num,
             "base_version": body.base_version,
             "entry_count": len(body.entries),
             "removal_count": len(body.removals),
+            "reservation_invalidation_count": len(reservation_invalidations),
         },
     }
 
@@ -419,6 +428,28 @@ def do_claim(
                 "courier_id": active["courier_id"],
             },
         )
+
+    # 预约件不能走省略预约安排的旧领件入口：有有效预约（未取消）的件必须
+    # 走 /api/reservations/{no}/claim，在固定本人与具体分钟并通过全局复核后发单。
+    reserved = conn.execute(
+        "SELECT reservation_no, status FROM reservations "
+        "WHERE package_no=? AND status IN (?, ?, ?) ORDER BY created_at",
+        (package_no, R.RSV_BOOKED, R.RSV_FIXED, R.RSV_SIGNED),
+    ).fetchone()
+    if reserved is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "package_has_reservation_use_scheduled_claim",
+                "message": f"件 {package_no} 有有效预约 {reserved['reservation_no']}"
+                f"（{reserved['status']}），不能走旧领件入口；预约件须由送件员选择本人与"
+                "计划中的具体上门起始分钟，经全部预约运力复核后通过预约领件接口领取。",
+                "reservation_no": reserved["reservation_no"],
+                "reservation_status": reserved["status"],
+                "scheduled_claim_path": f"/api/reservations/{reserved['reservation_no']}/claim",
+            },
+        )
+
     if prow["status"] == D.PKG_SIGNED:
         raise HTTPException(
             status_code=409,
@@ -634,10 +665,15 @@ def do_sign(conn: sqlite3.Connection, claim_no: str, body: SignIn) -> dict[str, 
         vrow = C.get_voucher_or_404(conn, voucher_no)
         voucher = C.voucher_dict(conn, vrow)
 
+    # 预约件签收：把预约置为 signed；所占用的十分钟与固定路线入口继续保留
+    # 在当日派程中（固定任务），供本日其他预约继续安排。
+    reservation = R.on_claim_signed(conn, claim_no, now)
+
     crow = S.get_claim_or_404(conn, claim_no)
     return {
         "claim": S.claim_dict(conn, crow),
         "cod_voucher": voucher,
+        "reservation": reservation,
         "event_detail": {
             "op": "sign_claim",
             "claim_no": claim_no,
@@ -648,6 +684,7 @@ def do_sign(conn: sqlite3.Connection, claim_no: str, body: SignIn) -> dict[str, 
             "cod_amount_cents": cod_amount,
             "voucher_no": None if voucher is None else voucher["voucher_no"],
             "shift_id": None if shift is None else shift["shift_id"],
+            "reservation_no": None if reservation is None else reservation["reservation_no"],
         },
     }
 
@@ -683,17 +720,24 @@ def do_return(conn: sqlite3.Connection, claim_no: str, body: ReturnIn) -> dict[s
         (new_status, now, crow["package_no"]),
     )
 
+    # 若该领件单来自预约固定领取：解除固定安排并取消预约、释放当日占用。
+    reservation = R.on_claim_returned(conn, claim_no, reason, now)
+
     crow = S.get_claim_or_404(conn, claim_no)
     prow = S.get_package_or_404(conn, crow["package_no"])
     return {
         "claim": S.claim_dict(conn, crow),
         "package": S.package_dict(conn, prow),
+        "reservation": reservation,
         "event_detail": {
             "op": "return_claim",
             "claim_no": claim_no,
             "package_no": crow["package_no"],
             "new_status": new_status,
             "destinations": res.destinations,
+            "reservation_no": None if reservation is None else reservation["reservation_no"],
+            "reservation_cancelled": reservation is not None
+            and reservation["status"] == R.RSV_CANCELLED,
         },
     }
 
@@ -1144,6 +1188,71 @@ def get_claim(
 
 
 # ---------------------------------------------------------------------------
+# 预约承诺与派件安排查询路由
+# ---------------------------------------------------------------------------
+
+@app.get("/api/service-days", tags=["reservations"])
+def list_service_days_route(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    return {"service_days": R.list_service_days(conn)}
+
+
+@app.get("/api/service-days/{service_date}", tags=["reservations"])
+def get_service_day_route(
+    service_date: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    """服务日配置（出勤日程、有向路程、冻结状态、预约计数）+ 当前可行派程。"""
+    view = R.config_view(conn, service_date)
+    plan = R.day_plan(conn, service_date)
+    view["plan"] = plan["plan"]
+    return view
+
+
+@app.get("/api/service-days/{service_date}/plan", tags=["reservations"])
+def get_service_day_plan_route(
+    service_date: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    """柜员查询具体可行的派送计划：每人各件顺序与上门起止分钟。"""
+    return R.day_plan(conn, service_date)
+
+
+@app.get("/api/reservations", tags=["reservations"])
+def list_reservations_route(
+    service_date: str | None = Query(default=None),
+    package_no: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    sql = "SELECT * FROM reservations WHERE 1=1"
+    params: list[Any] = []
+    if service_date:
+        R.validate_service_date(service_date)
+        sql += " AND service_date=?"
+        params.append(service_date.strip())
+    if package_no:
+        sql += " AND package_no=?"
+        params.append(package_no.strip())
+    if status:
+        if status not in {R.RSV_BOOKED, R.RSV_FIXED, R.RSV_SIGNED, R.RSV_CANCELLED}:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "bad_reservation_status", "message": f"未知预约状态 {status}"},
+            )
+        sql += " AND status=?"
+        params.append(status)
+    sql += " ORDER BY created_at, reservation_no"
+    rows = conn.execute(sql, params).fetchall()
+    return {"reservations": [R.reservation_dict(conn, r) for r in rows]}
+
+
+@app.get("/api/reservations/{reservation_no}", tags=["reservations"])
+def get_reservation_route(
+    reservation_no: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    row = R.get_reservation_or_404(conn, reservation_no)
+    return R.reservation_dict(conn, row)
+
+
+# ---------------------------------------------------------------------------
 # 代收现金查询路由
 # ---------------------------------------------------------------------------
 
@@ -1325,6 +1434,68 @@ def post_return(
         op_type="return_claim",
         payload=body.model_dump(),
         handler=lambda c: do_return(c, claim_no, body),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 预约承诺与派件安排写路由（同样走 operation_id 幂等与 IMMEDIATE 串行受理）
+# ---------------------------------------------------------------------------
+
+@app.post("/api/service-days/{service_date}/config", tags=["reservations"])
+def post_service_config(
+    service_date: str,
+    body: ServiceConfigIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    return execute_write(
+        conn,
+        operation_id=body.operation_id,
+        op_type="save_service_config",
+        payload={"service_date": service_date, **body.model_dump()},
+        handler=lambda c: R.save_config(c, service_date, body),
+    )
+
+
+@app.post("/api/reservations", tags=["reservations"])
+def post_reservation(
+    body: ReservationCreateIn, conn: sqlite3.Connection = Depends(get_conn)
+):
+    return execute_write(
+        conn,
+        operation_id=body.operation_id,
+        op_type="create_reservation",
+        payload=body.model_dump(),
+        handler=lambda c: R.create_reservation(c, body),
+    )
+
+
+@app.post("/api/reservations/{reservation_no}/cancel", tags=["reservations"])
+def post_reservation_cancel(
+    reservation_no: str,
+    body: ReservationCancelIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    return execute_write(
+        conn,
+        operation_id=body.operation_id,
+        op_type="cancel_reservation",
+        payload={"reservation_no": reservation_no, **body.model_dump()},
+        handler=lambda c: R.cancel_reservation(c, reservation_no, body),
+    )
+
+
+@app.post("/api/reservations/{reservation_no}/claim", tags=["reservations"])
+def post_reservation_claim(
+    reservation_no: str,
+    body: ReservationClaimIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    return execute_write(
+        conn,
+        operation_id=body.operation_id,
+        op_type="claim_reservation",
+        payload={"reservation_no": reservation_no, **body.model_dump()},
+        handler=lambda c: R.claim_reservation(c, reservation_no, body),
     )
 
 

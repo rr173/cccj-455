@@ -120,6 +120,16 @@ def package_dict(conn: sqlite3.Connection, p: sqlite3.Row) -> dict[str, Any]:
 
         cod_voucher = C.voucher_dict(conn, voucher_row)
 
+    # 该件的全部预约记录（含状态/固定安排/审计）；预约运力是独立核算，
+    # 但件详情与既有领件单一样把预约历史一并带出。
+    from . import reservations as R
+
+    reservation_rows = conn.execute(
+        "SELECT * FROM reservations WHERE package_no=? ORDER BY created_at, reservation_no",
+        (p["package_no"],),
+    ).fetchall()
+    reservations = [R.reservation_dict(conn, r) for r in reservation_rows]
+
     return {
         "package_no": p["package_no"],
         "paper_number": p["paper_number"],
@@ -130,6 +140,7 @@ def package_dict(conn: sqlite3.Connection, p: sqlite3.Row) -> dict[str, Any]:
         "anchor_entrance_id": p["anchor_entrance_id"],
         "cod_amount_cents": p["cod_amount_cents"],
         "cod_voucher": cod_voucher,
+        "reservations": reservations,
         "created_at": p["created_at"],
         "updated_at": p["updated_at"],
         "origins": origins,

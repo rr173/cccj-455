@@ -105,3 +105,55 @@ class ShiftSealIn(BaseModel):
     # 柜员刚核对过的班次账单校验值；期间新增代收/缴款/冲正会使校验值变化，须重新核对。
     expected_bill_checksum: str = Field(min_length=1, max_length=128)
     operator: str | None = Field(default="counter-01", max_length=64)
+
+
+# ---------------------------------------------------------------------------
+# 预约承诺与派件安排
+# ---------------------------------------------------------------------------
+
+class CourierScheduleIn(BaseModel):
+    courier_id: str = Field(min_length=1, max_length=64, description="送件员编号")
+    courier_name: str = Field(min_length=1, max_length=64)
+    start_min: int = Field(ge=0, le=1440, description="出勤起点：当天零点起整数分钟")
+    end_min: int = Field(ge=0, le=1440, description="出勤结束：返回不得晚于该分钟；不跨日")
+    depart_counter_id: str = Field(min_length=1, max_length=64, description="出发柜台地点节点")
+    return_counter_id: str = Field(min_length=1, max_length=64, description="返回柜台地点节点（可与出发不同）")
+
+
+class TravelLegIn(BaseModel):
+    from_node: str = Field(min_length=1, max_length=64, description="起点节点：实体入口或柜台地点")
+    to_node: str = Field(min_length=1, max_length=64, description="终点节点；往返可分别登记")
+    minutes: int = Field(ge=0, le=100000, description="非负整数分钟路程（有向）")
+
+
+class ServiceConfigIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
+    operator: str | None = Field(default="counter-01", max_length=64)
+    couriers: list[CourierScheduleIn] = Field(min_length=1, description="该服务日可出勤送件员（每人一段）")
+    travels: list[TravelLegIn] = Field(
+        default_factory=list,
+        description="各实体入口与柜台之间任意两处的有向路程；首张预约受理前可整批调整",
+    )
+
+
+class ReservationCreateIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
+    operator: str | None = Field(default="counter-01", max_length=64)
+    package_no: str = Field(min_length=1, max_length=64)
+    service_date: str = Field(min_length=8, max_length=10, description="服务日 YYYY-MM-DD")
+    window_start_min: int = Field(ge=0, le=1440, description="居民接受上门范围起点（分钟）")
+    window_end_min: int = Field(ge=0, le=1440, description="范围终点；十分钟办理须完整落入")
+
+
+class ReservationCancelIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
+    reason: str | None = Field(default=None, max_length=500)
+    operator: str | None = Field(default="counter-01", max_length=64)
+
+
+class ReservationClaimIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
+    courier_id: str = Field(min_length=1, max_length=64, description="领取人（必须是该服务日登记出勤者）")
+    courier_name: str = Field(min_length=1, max_length=64)
+    start_min: int = Field(ge=0, le=1440, description="计划中的具体上门起始分钟；固定后不可再改")
+    operator: str | None = Field(default="courier-app", max_length=64)
