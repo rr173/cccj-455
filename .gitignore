@@ -1,0 +1,17 @@
+# 运行期数据库与 WAL 文件
+/data/*.db
+/data/*.db-wal
+/data/*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 虚拟环境
+.venv/
+venv/
+
+# 编辑器/系统
+.DS_Store
