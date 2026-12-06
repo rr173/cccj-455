@@ -22,14 +22,19 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import db, domain as D
+from . import cod as C
 from . import serializers as S
 from .domain import PublishError
 from .schemas import (
     ClaimIn,
     ConfirmIn,
     IntakeIn,
+    PaymentIn,
     PublishIn,
+    ReversalIn,
     ReturnIn,
+    ShiftOpenIn,
+    ShiftSealIn,
     SignIn,
 )
 
@@ -42,8 +47,8 @@ async def lifespan(_app: FastAPI) -> Iterator[None]:
 
 app = FastAPI(
     title="街道门牌换牌 · 本地送件后端",
-    description="Python + FastAPI + SQLite；虚构门牌与件号。",
-    version="1.0.0",
+    description="Python + FastAPI + SQLite；虚构门牌与件号；含代收现金交班结账。",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -276,8 +281,8 @@ def do_intake(conn: sqlite3.Connection, body: IntakeIn) -> dict[str, Any]:
 
     conn.execute(
         "INSERT INTO packages(package_no, paper_number, specified_version, intake_version, "
-        "operator, status, anchor_entrance_id, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        "operator, status, anchor_entrance_id, cod_amount_cents, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
         (
             body.package_no,
             paper,
@@ -285,6 +290,7 @@ def do_intake(conn: sqlite3.Connection, body: IntakeIn) -> dict[str, Any]:
             scope_version,
             body.operator,
             status,
+            body.cod_amount_cents,
             now,
             now,
         ),
@@ -306,6 +312,7 @@ def do_intake(conn: sqlite3.Connection, body: IntakeIn) -> dict[str, Any]:
             "scope_version": scope_version,
             "origin_count": len(roots),
             "status": status,
+            "cod_amount_cents": body.cod_amount_cents,
         },
     }
 
@@ -532,7 +539,50 @@ def do_sign(conn: sqlite3.Connection, claim_no: str, body: SignIn) -> dict[str, 
             detail={"code": "entrance_not_active", "message": "领件入口已不在现行表中"},
         )
 
+    # 代收现金规则：只登记实收现金，金额为整数分，必须等于入柜固定代收额；
+    # 零元件不涉及现金，不得填班次。
+    prow = S.get_package_or_404(conn, crow["package_no"])
+    cod_amount = int(prow["cod_amount_cents"])
+    cash = body.cash_collected_cents
+    shift_id = (body.shift_id or "").strip() or None
+    if cod_amount > 0:
+        if cash is None or shift_id is None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "cod_cash_or_shift_missing",
+                    "message": f"代收件 {crow['package_no']} 固定代收额为 {cod_amount} 分，"
+                    "签收时必须填报等额实收现金 cash_collected_cents 并指定领件员本人当前的未结班次",
+                    "package_no": crow["package_no"],
+                    "cod_amount_cents": cod_amount,
+                },
+            )
+        if cash != cod_amount:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "cod_cash_amount_mismatch",
+                    "message": f"实收现金 {cash} 分与该件固定代收额 {cod_amount} 分不一致，"
+                    "代收签收须等额；请核对后重报。",
+                    "cod_amount_cents": cod_amount,
+                    "cash_collected_cents": cash,
+                },
+            )
+        shift = C.require_open_shift_for_courier(conn, shift_id, crow["courier_id"])
+    else:
+        if cash is not None or shift_id is not None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "zero_cod_takes_no_cash",
+                    "message": "该件代收额为零（零元件照常办理），签收不得填报实收现金或班次",
+                    "package_no": crow["package_no"],
+                },
+            )
+        shift = None
+
     now = D.now_iso()
+    seq = C.next_event_seq(conn)
     conn.execute(
         "UPDATE claims SET status=?, sign_scanned_entrance_id=?, sign_version=?, "
         "sign_house_number=?, signed_at=? WHERE claim_no=?",
@@ -549,9 +599,45 @@ def do_sign(conn: sqlite3.Connection, claim_no: str, body: SignIn) -> dict[str, 
         "UPDATE packages SET status=?, updated_at=? WHERE package_no=?",
         (D.PKG_SIGNED, now, crow["package_no"]),
     )
+
+    voucher: dict[str, Any] | None = None
+    if cod_amount > 0:
+        # 一次有效代收签收恰好产生一张代收凭据；签收失败已在上面拦截，不会走到这里。
+        voucher_no = C.new_voucher_no()
+        conn.execute(
+            "INSERT INTO cod_vouchers(voucher_no, package_no, claim_no, courier_id, "
+            "courier_name, shift_id, amount_cents, sign_seq, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                voucher_no,
+                crow["package_no"],
+                claim_no,
+                crow["courier_id"],
+                crow["courier_name"],
+                shift["shift_id"],
+                cod_amount,
+                seq,
+                now,
+            ),
+        )
+        C.append_ledger(
+            conn,
+            courier_id=crow["courier_id"],
+            voucher_no=voucher_no,
+            event_kind=C.LEDGER_VOUCHER,
+            ref_no=voucher_no,
+            shift_id=shift["shift_id"],
+            seq=seq,
+            delta_cents=cod_amount,
+            now=now,
+        )
+        vrow = C.get_voucher_or_404(conn, voucher_no)
+        voucher = C.voucher_dict(conn, vrow)
+
     crow = S.get_claim_or_404(conn, claim_no)
     return {
         "claim": S.claim_dict(conn, crow),
+        "cod_voucher": voucher,
         "event_detail": {
             "op": "sign_claim",
             "claim_no": claim_no,
@@ -559,6 +645,9 @@ def do_sign(conn: sqlite3.Connection, claim_no: str, body: SignIn) -> dict[str, 
             "scanned_entrance_id": scanned,
             "sign_version": cur_v,
             "sign_house_number": current_number,
+            "cod_amount_cents": cod_amount,
+            "voucher_no": None if voucher is None else voucher["voucher_no"],
+            "shift_id": None if shift is None else shift["shift_id"],
         },
     }
 
@@ -605,6 +694,336 @@ def do_return(conn: sqlite3.Connection, claim_no: str, body: ReturnIn) -> dict[s
             "package_no": crow["package_no"],
             "new_status": new_status,
             "destinations": res.destinations,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 代收现金：班次、缴款、冲正、封账
+# ---------------------------------------------------------------------------
+
+def do_shift_open(conn: sqlite3.Connection, body: ShiftOpenIn) -> dict[str, Any]:
+    courier_id = body.courier_id.strip()
+    courier_name = body.courier_name.strip()
+    existing = C.get_open_shift(conn, courier_id)
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "shift_already_open",
+                "message": f"送件员 {courier_id} 已有未结班次 {existing['shift_id']}，"
+                "同一送件员同一时刻只能有一个未结班次；请先封账再开新班。",
+                "courier_id": courier_id,
+                "open_shift_id": existing["shift_id"],
+            },
+        )
+    shift_id = C.new_shift_id()
+    now = D.now_iso()
+    seq = C.next_event_seq(conn)
+    conn.execute(
+        "INSERT INTO shifts(shift_id, courier_id, courier_name, operator, status, "
+        "opened_at, sealed_at, bill_snapshot_json) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+        (shift_id, courier_id, courier_name, body.operator, C.SHIFT_OPEN, now),
+    )
+    # 开班边界（零增量流水）：标定接手时刻，供交班单计算「接手欠款」。
+    C.append_ledger(
+        conn,
+        courier_id=courier_id,
+        voucher_no="-",
+        event_kind=C.LEDGER_SHIFT_BOUNDARY,
+        ref_no=shift_id,
+        shift_id=shift_id,
+        seq=seq,
+        delta_cents=0,
+        now=now,
+    )
+    srow = C.get_shift_or_404(conn, shift_id)
+    return {
+        "shift": C.shift_dict(conn, srow),
+        "event_detail": {
+            "op": "open_shift",
+            "shift_id": shift_id,
+            "courier_id": courier_id,
+        },
+    }
+
+
+def do_payment(conn: sqlite3.Connection, body: PaymentIn) -> dict[str, Any]:
+    shift_id = body.shift_id.strip()
+    # 先按班次确定送件员（班次必须未结）；明细中的凭据必须属于同一送件员。
+    shift = C.get_shift_or_404(conn, shift_id)
+    if shift["status"] != C.SHIFT_OPEN:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "shift_not_open",
+                "message": f"班次 {shift_id} 已封账，不能再登记缴款",
+                "shift_id": shift_id,
+            },
+        )
+    courier_id = shift["courier_id"]
+
+    # 明细校验：凭据不重复、金额为正、属于同一送件员、不超缴。
+    seen: set[str] = set()
+    allocations: list[tuple[sqlite3.Row, int]] = []
+    for item in body.items:
+        vno = item.voucher_no.strip()
+        if vno in seen:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "duplicate_voucher_in_payment",
+                    "message": f"同一笔缴款里凭据 {vno} 出现了多次，请合并为一条明细",
+                    "voucher_no": vno,
+                },
+            )
+        seen.add(vno)
+        if item.amount_cents <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "non_positive_allocation",
+                    "message": "每条核销金额必须是正数",
+                    "voucher_no": vno,
+                    "amount_cents": item.amount_cents,
+                },
+            )
+        vrow = C.get_voucher_or_404(conn, vno)
+        if vrow["courier_id"] != courier_id:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "voucher_courier_mismatch",
+                    "message": f"凭据 {vno} 属于送件员 {vrow['courier_id']}，"
+                    f"不能在送件员 {courier_id} 的班次 {shift_id} 中核销",
+                    "voucher_no": vno,
+                    "voucher_courier_id": vrow["courier_id"],
+                    "shift_courier_id": courier_id,
+                },
+            )
+        outstanding = C.voucher_outstanding_at(conn, vno)
+        if item.amount_cents > outstanding:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "voucher_overpayment",
+                    "message": f"凭据 {vno} 当前欠款 {outstanding} 分，"
+                    f"本次分配 {item.amount_cents} 分构成超缴，任一凭据都不能超缴",
+                    "voucher_no": vno,
+                    "outstanding_cents": outstanding,
+                    "requested_cents": item.amount_cents,
+                },
+            )
+        allocations.append((vrow, item.amount_cents))
+
+    allocated = sum(amt for _, amt in allocations)
+    if allocated != body.total_cents:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "payment_total_mismatch",
+                "message": f"核销明细总和 {allocated} 分不等于实收总额 {body.total_cents} 分；"
+                "缴款只登记实收现金，分配金额总和必须与实收一致。",
+                "total_cents": body.total_cents,
+                "allocated_cents": allocated,
+            },
+        )
+
+    now = D.now_iso()
+    seq = C.next_event_seq(conn)
+    payment_no = C.new_payment_no()
+    conn.execute(
+        "INSERT INTO cod_payments(payment_no, courier_id, courier_name, shift_id, "
+        "total_cents, operator, pay_seq, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            payment_no,
+            courier_id,
+            shift["courier_name"],
+            shift_id,
+            body.total_cents,
+            body.operator,
+            seq,
+            now,
+        ),
+    )
+    for vrow, amt in allocations:
+        conn.execute(
+            "INSERT INTO cod_payment_items(payment_no, voucher_no, amount_cents) "
+            "VALUES (?, ?, ?)",
+            (payment_no, vrow["voucher_no"], amt),
+        )
+        C.append_ledger(
+            conn,
+            courier_id=courier_id,
+            voucher_no=vrow["voucher_no"],
+            event_kind=C.LEDGER_PAYMENT,
+            ref_no=payment_no,
+            shift_id=shift_id,
+            seq=seq,
+            delta_cents=-amt,
+            now=now,
+        )
+
+    srow = C.get_shift_or_404(conn, shift_id)
+    return {
+        "payment": C._payment_detail(conn, C.get_payment_or_404(conn, payment_no)),
+        "bill_checksum": C.build_live_bill(conn, srow)["bill_checksum"],
+        "event_detail": {
+            "op": "register_cod_payment",
+            "payment_no": payment_no,
+            "shift_id": shift_id,
+            "courier_id": courier_id,
+            "total_cents": body.total_cents,
+            "voucher_count": len(allocations),
+        },
+    }
+
+
+def do_reversal(conn: sqlite3.Connection, body: ReversalIn) -> dict[str, Any]:
+    shift_id = body.shift_id.strip()
+    shift = C.get_shift_or_404(conn, shift_id)
+    if shift["status"] != C.SHIFT_OPEN:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "shift_not_open",
+                "message": f"班次 {shift_id} 已封账，不能再办理冲正",
+                "shift_id": shift_id,
+            },
+        )
+    payment = C.get_payment_or_404(conn, body.payment_no.strip())
+    if payment["courier_id"] != shift["courier_id"]:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "reversal_courier_mismatch",
+                "message": f"缴款 {payment['payment_no']} 属于送件员 {payment['courier_id']}，"
+                f"不能在送件员 {shift['courier_id']} 的班次中冲正",
+                "payment_no": payment["payment_no"],
+                "payment_courier_id": payment["courier_id"],
+                "shift_courier_id": shift["courier_id"],
+            },
+        )
+    already = conn.execute(
+        "SELECT reversal_no FROM cod_reversals WHERE payment_no=?",
+        (payment["payment_no"],),
+    ).fetchone()
+    if already is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "payment_already_reversed",
+                "message": f"缴款 {payment['payment_no']} 已由冲正 {already['reversal_no']} "
+                "全笔冲正过，每笔缴款只能冲正一次",
+                "payment_no": payment["payment_no"],
+                "reversal_no": already["reversal_no"],
+            },
+        )
+
+    items = conn.execute(
+        "SELECT voucher_no, amount_cents FROM cod_payment_items "
+        "WHERE payment_no=? ORDER BY id",
+        (payment["payment_no"],),
+    ).fetchall()
+
+    now = D.now_iso()
+    seq = C.next_event_seq(conn)
+    reversal_no = C.new_reversal_no()
+    conn.execute(
+        "INSERT INTO cod_reversals(reversal_no, payment_no, courier_id, shift_id, reason, "
+        "operator, reversal_seq, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            reversal_no,
+            payment["payment_no"],
+            shift["courier_id"],
+            shift_id,
+            body.reason.strip(),
+            body.operator,
+            seq,
+            now,
+        ),
+    )
+    # 按原明细恢复各件欠款（冲正流水与被冲正缴款的核销额一一对应）。
+    for it in items:
+        C.append_ledger(
+            conn,
+            courier_id=shift["courier_id"],
+            voucher_no=it["voucher_no"],
+            event_kind=C.LEDGER_REVERSAL,
+            ref_no=reversal_no,
+            shift_id=shift_id,
+            seq=seq,
+            delta_cents=int(it["amount_cents"]),
+            now=now,
+        )
+
+    rrow = conn.execute(
+        "SELECT * FROM cod_reversals WHERE reversal_no=?", (reversal_no,)
+    ).fetchone()
+    srow = C.get_shift_or_404(conn, shift_id)
+    return {
+        "reversal": C._reversal_detail(conn, rrow),
+        "bill_checksum": C.build_live_bill(conn, srow)["bill_checksum"],
+        "event_detail": {
+            "op": "reverse_cod_payment",
+            "reversal_no": reversal_no,
+            "payment_no": payment["payment_no"],
+            "original_payment_shift_id": payment["shift_id"],
+            "shift_id": shift_id,
+            "courier_id": shift["courier_id"],
+            "reversed_total_cents": payment["total_cents"],
+            "reason": body.reason.strip(),
+        },
+    }
+
+
+def do_seal_shift(conn: sqlite3.Connection, shift_id: str, body: ShiftSealIn) -> dict[str, Any]:
+    shift = C.get_shift_or_404(conn, shift_id)
+    if shift["status"] != C.SHIFT_OPEN:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "shift_not_open",
+                "message": f"班次 {shift_id} 已封账，不能重复封账",
+                "shift_id": shift_id,
+                "status": shift["status"],
+            },
+        )
+
+    # 乐观核对：柜员必须拿着刚核对过的账单校验值来封账；期间若该班新增代收、
+    # 缴款或冲正，校验值会变化 -> 拒绝并返回最新账单要求重新核对。
+    live_bill = C.build_live_bill(conn, shift)
+    if live_bill["bill_checksum"] != body.expected_bill_checksum.strip():
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "shift_bill_changed_recheck_required",
+                "message": "班次账单自上次核对后又发生了代收、缴款或冲正，"
+                "请按返回的最新账单重新核对后再封账。",
+                "shift_id": shift_id,
+                "expected_bill_checksum": body.expected_bill_checksum,
+                "latest_bill": live_bill,
+            },
+        )
+
+    now = D.now_iso()
+    sealed_bill = dict(live_bill)
+    sealed_bill["status"] = C.SHIFT_SEALED
+    sealed_bill["sealed_at"] = now
+    snapshot = json.dumps(sealed_bill, ensure_ascii=False)
+    conn.execute(
+        "UPDATE shifts SET status=?, sealed_at=?, bill_snapshot_json=? WHERE shift_id=?",
+        (C.SHIFT_SEALED, now, snapshot, shift_id),
+    )
+    srow = C.get_shift_or_404(conn, shift_id)
+    return {
+        "shift": C.shift_dict(conn, srow),
+        "event_detail": {
+            "op": "seal_shift",
+            "shift_id": shift_id,
+            "courier_id": shift["courier_id"],
+            "outgoing_debt_cents": sealed_bill["totals"]["outgoing_debt_cents"],
+            "bill_checksum": sealed_bill["bill_checksum"],
         },
     }
 
@@ -725,6 +1144,101 @@ def get_claim(
 
 
 # ---------------------------------------------------------------------------
+# 代收现金查询路由
+# ---------------------------------------------------------------------------
+
+@app.get("/api/cod/overview", tags=["cod"])
+def cod_overview_route(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    """代收总览：未结/已封班次清单 + 各送件员凭据数与当前欠款。"""
+    return C.cod_overview(conn)
+
+
+@app.get("/api/cod/shifts", tags=["cod"])
+def list_shifts(
+    status: str | None = Query(default=None),
+    courier_id: str | None = Query(default=None),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    if status is not None and status not in {C.SHIFT_OPEN, C.SHIFT_SEALED}:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "bad_shift_status", "message": f"未知班次状态 {status}"},
+        )
+    sql = "SELECT * FROM shifts WHERE 1=1"
+    params: list[Any] = []
+    if status:
+        sql += " AND status=?"
+        params.append(status)
+    if courier_id:
+        sql += " AND courier_id=?"
+        params.append(courier_id)
+    sql += " ORDER BY opened_at, shift_id"
+    rows = conn.execute(sql, params).fetchall()
+    return {"shifts": [C.shift_summary(r) for r in rows]}
+
+
+@app.get("/api/cod/shifts/open", tags=["cod"])
+def list_open_shifts(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
+    rows = conn.execute(
+        "SELECT * FROM shifts WHERE status=? ORDER BY opened_at, shift_id",
+        (C.SHIFT_OPEN,),
+    ).fetchall()
+    return {"shifts": [C.shift_summary(r) for r in rows]}
+
+
+@app.get("/api/cod/shifts/{shift_id}", tags=["cod"])
+def get_shift_route(
+    shift_id: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    """班次详情：未结班返回实时账单（带最新校验值）；已封班返回冻结交班单。"""
+    row = C.get_shift_or_404(conn, shift_id)
+    return C.shift_dict(conn, row)
+
+
+@app.get("/api/cod/couriers/{courier_id}/account", tags=["cod"])
+def courier_account_route(
+    courier_id: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    """现账：该送件员每张凭据现在还欠多少，以及冲正发生在哪班。"""
+    return C.courier_account(conn, courier_id)
+
+
+@app.get("/api/cod/vouchers", tags=["cod"])
+def list_vouchers(
+    courier_id: str | None = Query(default=None),
+    outstanding_only: bool = Query(default=False),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> dict[str, Any]:
+    sql = "SELECT * FROM cod_vouchers WHERE 1=1"
+    params: list[Any] = []
+    if courier_id:
+        sql += " AND courier_id=?"
+        params.append(courier_id)
+    sql += " ORDER BY sign_seq, voucher_no"
+    rows = conn.execute(sql, params).fetchall()
+    vouchers = [C.voucher_dict(conn, r) for r in rows]
+    if outstanding_only:
+        vouchers = [v for v in vouchers if v["outstanding_cents"] > 0]
+    return {"vouchers": vouchers}
+
+
+@app.get("/api/cod/vouchers/{voucher_no}", tags=["cod"])
+def get_voucher_route(
+    voucher_no: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    row = C.get_voucher_or_404(conn, voucher_no)
+    return C.voucher_dict(conn, row)
+
+
+@app.get("/api/cod/payments/{payment_no}", tags=["cod"])
+def get_payment_route(
+    payment_no: str, conn: sqlite3.Connection = Depends(get_conn)
+) -> dict[str, Any]:
+    row = C.get_payment_or_404(conn, payment_no)
+    return C._payment_detail(conn, row)
+
+
+# ---------------------------------------------------------------------------
 # 写路由（显式签名，FastAPI 正常注入 body / 路径参数 / 连接）
 # ---------------------------------------------------------------------------
 
@@ -811,6 +1325,64 @@ def post_return(
         op_type="return_claim",
         payload=body.model_dump(),
         handler=lambda c: do_return(c, claim_no, body),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 代收现金写路由（同样沿用 operation_id 重送约定与 IMMEDIATE 串行受理）
+# ---------------------------------------------------------------------------
+
+@app.post("/api/cod/shifts", tags=["cod"])
+def post_shift_open(
+    body: ShiftOpenIn, conn: sqlite3.Connection = Depends(get_conn)
+):
+    return execute_write(
+        conn,
+        operation_id=body.operation_id,
+        op_type="open_shift",
+        payload=body.model_dump(),
+        handler=lambda c: do_shift_open(c, body),
+    )
+
+
+@app.post("/api/cod/payments", tags=["cod"])
+def post_payment(
+    body: PaymentIn, conn: sqlite3.Connection = Depends(get_conn)
+):
+    return execute_write(
+        conn,
+        operation_id=body.operation_id,
+        op_type="register_cod_payment",
+        payload=body.model_dump(),
+        handler=lambda c: do_payment(c, body),
+    )
+
+
+@app.post("/api/cod/reversals", tags=["cod"])
+def post_reversal(
+    body: ReversalIn, conn: sqlite3.Connection = Depends(get_conn)
+):
+    return execute_write(
+        conn,
+        operation_id=body.operation_id,
+        op_type="reverse_cod_payment",
+        payload=body.model_dump(),
+        handler=lambda c: do_reversal(c, body),
+    )
+
+
+@app.post("/api/cod/shifts/{shift_id}/seal", tags=["cod"])
+def post_shift_seal(
+    shift_id: str,
+    body: ShiftSealIn,
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    return execute_write(
+        conn,
+        operation_id=body.operation_id,
+        op_type="seal_shift",
+        payload={"shift_id": shift_id, **body.model_dump()},
+        handler=lambda c: do_seal_shift(c, shift_id, body),
     )
 
 

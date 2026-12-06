@@ -11,6 +11,13 @@
   **单子有效、扫码入口=领件入口、该入口仍是唯一可送达去处**；
 - 入口分拆/合并/撤除后，旧单不能异地签收、不能直接派第二人，
   必须**先按原单登记实物退回，再按新去处重新领取**；
+- 代收点承接**货到付款（代收现金）件**：入柜登记固定代收额（整数分，省略为零），
+  代收签收须填报**等额实收**并指定领件员本人当前的**未结班次**，成功即生成
+  记下件号/领件单/收款送件员/发生班次/金额的**代收凭据**；
+- 柜台按送件员办**代收现金交班结账**：一笔缴款可部分付款、可一笔付多件、
+  可核销旧班留下的欠款；记错的缴款可在该送件员任一未结班次**全笔冲正一次**
+  （允许冲正前班缴款），按原明细恢复各件欠款；交班单封存后始终显示当时的账，
+  现账则逐件标注当前欠款与冲正发生班次，可带欠交班、下一班接着追缴；
 - 所有写操作支持 `operation_id` 幂等重放；并发受理按 SQLite 写事务排成
   可解释的顺序；重启后全部状态可查。
 
@@ -27,14 +34,18 @@
 │   ├── main.py            # FastAPI 路由；写事务、幂等重放、受理序号 seq
 │   ├── db.py              # SQLite schema、每请求连接、初始化（DELIVERY_DB 切换库）
 │   ├── domain.py          # 版本校验、接替图追踪、去处判定、发布后在柜件重算
+│   ├── cod.py             # 代收现金：班次/凭据/缴款/冲正、流水账本与交班单
 │   ├── schemas.py         # Pydantic 请求模型（所有写请求必带 operation_id）
 │   └── serializers.py     # 行 -> API 字典（附带实时 resolution / 签收可签性）
 ├── scripts/
 │   ├── demo.py            # 可复跑剧本（纯标准库 HTTP 客户端）+ --verify 重启核对
+│   ├── cod_demo.py        # 代收交班剧本：跨件缴款在下一班被冲正 + 重启核对
 │   ├── run_demo.sh        # 一键：重置库 → 启动 → 剧本 → 重启 → 持久化核对
-│   └── concurrency_check.py  # 争领竞争 / 同编号并发幂等 / 发布×签收交错
+│   ├── run_cod_demo.sh    # 代收交班一键剧本（独立库 data/cod_demo.db）
+│   └── concurrency_check.py  # 争领竞争 / 同编号并发幂等 / 发布×签收 / 代收缴款×封账交错
 ├── tests/
-│   └── test_flow.py       # 9 组 unittest，覆盖全部核心规则（TestClient + 临时库）
+│   ├── test_flow.py       # 9 组 unittest，门牌/领退/签收核心规则（TestClient + 临时库）
+│   └── test_cod_flow.py   # 13 组 unittest，代收签收/缴款/冲正/封账/交班单规则
 ├── requirements.txt       # fastapi / uvicorn / pydantic
 ├── requirements-dev.txt    # 测试用 httpx（FastAPI TestClient 依赖）
 └── README.md
@@ -113,6 +124,25 @@ python scripts/concurrency_check.py --port 8012
 8 线程用同一 `operation_id` 并发领件 → 全部返回首次的同一 `seq` 与领件单；
 10 轮「分拆发布 × 旧单签收」交错 → 4 轮签收先提交（成功且 `sign_version`
 为旧版）、6 轮发布先提交（签收 409），所有回执都能对应唯一受理顺序。
+**代收现金部分**另验证：6 线程并发缴款受「不得超缴」约束、成功笔数与逐件
+余额严格对应；同编号并发缴款只核销一次；5 轮「封账 × 代收签收」交错的
+回执只有两种可解释结局（封账先提交→签收 `shift_not_open`，签收先提交→
+封账 `shift_bill_changed_recheck_required`）。
+
+代收现金交班结账一键示例（独立库 `data/cod_demo.db`，含重启核对）：
+
+```bash
+bash scripts/run_cod_demo.sh
+# 或指定端口/解释器：
+PORT=8014 PYTHON=/path/to/venv/bin/python bash scripts/run_cod_demo.sh
+```
+
+剧本（**65 项断言** + 重启后 **8 项**）演示：固定代收额入柜与零元件、
+代收签收的等额实收/本人班次校验、签收失败与退回不产生代收、部分付款与
+一笔付多件、封账乐观核对（改动后须重新核对），以及重点故事——
+**SHF-1 的一笔跨件缴款 4000 分在 SHF-2 被全笔冲正**：两班交班单各自记下
+接手欠款、本班代收/缴款/冲正与交出欠款，封存旧单始终保留被冲正的原缴款，
+现账则按原明细恢复逐件欠款并标注冲正发生班次。
 
 规则回归测试：
 
@@ -144,14 +174,26 @@ python -m unittest discover -s tests -v
 | GET | `/api/versions/current` | 现行版 |
 | GET | `/api/versions/{n}` | 指定旧版（旧版永久可查） |
 | POST | `/api/versions` | 发布一版成批门牌表（事务） |
-| POST | `/api/packages` | 入柜核牌 |
+| POST | `/api/packages` | 入柜核牌（可带 `cod_amount_cents` 固定代收额，省略为零） |
 | GET | `/api/packages?status=&courier_id=` | 件列表（可按状态/送件员过滤） |
-| GET | `/api/packages/{package_no}` | 件详情：原入口、实时去处、确认与全部领件单 |
+| GET | `/api/packages/{package_no}` | 件详情：原入口、实时去处、确认、全部领件单与代收凭据 |
 | POST | `/api/packages/{package_no}/confirm` | 柜员独立确认指定在用入口（必填说明） |
 | POST | `/api/packages/{package_no}/claim` | 领件（一件同时仅一张有效领件单） |
 | GET | `/api/claims/{claim_no}` | 领件单详情 + 当前 `signable_now` 判定 |
-| POST | `/api/claims/{claim_no}/sign` | 送件员扫码签收 |
+| POST | `/api/claims/{claim_no}/sign` | 送件员扫码签收（代收件须带等额实收与本人未结班次） |
 | POST | `/api/claims/{claim_no}/return` | 按原领件单登记实物退回 |
+| GET | `/api/cod/overview` | 代收总览：未结/已封班次、各送件员凭据数与当前欠款 |
+| GET | `/api/cod/shifts?status=&courier_id=` | 班次列表（轻量摘要） |
+| GET | `/api/cod/shifts/open` | 当前全部未结班次 |
+| GET | `/api/cod/shifts/{shift_id}` | 班次账单：未结班实时构建、已封班返回冻结交班单 |
+| POST | `/api/cod/shifts` | 送件员开未结班次（同一送件员同时仅一个） |
+| POST | `/api/cod/shifts/{shift_id}/seal` | 凭刚核对的账单校验值封账（交班单封存） |
+| POST | `/api/cod/payments` | 登记一笔实收缴款并指明核销哪些凭据、各付多少 |
+| POST | `/api/cod/reversals` | 在未结班次凭原缴款编号全笔冲正一次（可冲正前班缴款） |
+| GET | `/api/cod/couriers/{courier_id}/account` | 现账：逐凭据当前欠款 + 每笔核销的冲正发生班次 |
+| GET | `/api/cod/vouchers?courier_id=&outstanding_only=` | 代收凭据列表 |
+| GET | `/api/cod/vouchers/{voucher_no}` | 单张代收凭据（含当前欠款） |
+| GET | `/api/cod/payments/{payment_no}` | 单笔缴款明细（含是否已被冲正） |
 
 件状态机：
 
@@ -217,14 +259,17 @@ python -m unittest discover -s tests -v
   "operation_id": "OP-IN-1",
   "package_no": "PKG-CURL-1",
   "paper_number": "青梧巷7号",
-  "version": 1
+  "version": 1,
+  "cod_amount_cents": 3500
 }
 ```
 
 - 带 `version`：**只查该版**的门牌表（版本不存在 → 404）；
 - 不带 `version`：查入柜时已发布的**各版**，把纸单门牌命中的入口按
   `(入口, 查到的版本)` 保存到 `package_origins`；
-- 之后新版中出现的同号门牌**不会**加入这件的候选。
+- 之后新版中出现的同号门牌**不会**加入这件的候选；
+- 可选 `cod_amount_cents`：固定代收额（整数分，只登记实收现金口径），
+  省略为零；代收功能上线前的旧件入库时也按零办理（见第 5 节）。
 
 响应里的 `package.resolution` 是实时追查结果：
 
@@ -335,10 +380,139 @@ curl -s "$B/api/events?limit=50" | python3 -m json.tool
   新门牌；`house_number_at_claim / claim_version` 保持领取时原值。
 - 任一条件不满足返回 409 并带 `resolution` 与 `required_next_step`，
   引导走 `/return`。
+- 三个门牌条件通过后，代收件还要通过第 5.2 节的现金校验（等额实收 +
+  本人当前未结班次）；现金校验失败时签收整体失败，不产生代收凭据。
 
 ---
 
-## 5. 并发、顺序与持久化
+## 5. 代收现金（货到付款）交班结账
+
+### 5.1 数据口径与账本模型
+
+- 只登记**实收现金**，所有金额都是**整数分**（如 3500 表示 35.00 元），
+  不引入小数与四舍五入。
+- 入柜时可登记 `cod_amount_cents` 固定代收额；**省略为零，代收功能上线前的
+  旧件也按零办理**（启动时自动给旧库补列，默认 0）。
+- 代收件的领退、核验签收仍完全沿用第 4 节规则；代收逻辑只在签收成功的
+  同一事务内追加。
+- 每张代收凭据在 `cod_ledger` 流水账本上维护逐件余额：
+
+  | 事件 | 时机 | 流水 delta |
+  |---|---|---|
+  | `voucher` | 一次有效的代收签收 | `+代收额`（欠款产生） |
+  | `payment` | 缴款核销某凭据 | `-本次核销额` |
+  | `reversal` | 缴款被全笔冲正 | `+按原明细恢复额` |
+  | `shift_boundary` | 开班（零增量） | `0`，标定接手时刻 |
+
+  因而 **凭据当前欠款 = 该凭据全部流水之和**，恒满足 `0 ≤ 欠款 ≤ 代收额`；
+  某班次的**接手欠款** = 开班边界之前各凭据的欠款，**交出欠款** = 封账时刻
+  各凭据的当前欠款。
+
+### 5.2 代收签收规则
+
+`POST /api/claims/{claim_no}/sign` 在原三条件（领件单有效、扫码入口=领件
+入口、该入口仍是唯一可送达去处）之外，增加现金校验：
+
+- 件的代收额 **> 0** 时，请求必须带：
+  - `cash_collected_cents`：实收现金，**必须等于**该件固定代收额
+    （不等 → 422 `cod_cash_amount_mismatch`；缺实收或缺班次
+    → 422 `cod_cash_or_shift_missing`）；
+  - `shift_id`：领件员本人**当前的未结班次**（不存在 → 404
+    `shift_not_found`；已封账 → 409 `shift_not_open`；属于别的送件员
+    → 409 `shift_courier_mismatch`）。
+- 一次有效签收在同一事务内生成一张代收凭据，记下**件号、领件单、收款
+  送件员、发生班次、金额**，响应字段为 `cod_voucher`。
+- **签收失败或实物退回不产生代收**；零元件（代收额 0）照常签收，
+  不得带现金或班次（422 `zero_cod_takes_no_cash`），也不产生凭据。
+
+### 5.3 班次、缴款与冲正
+
+- `POST /api/cod/shifts` 开班：同一送件员同一时刻只能有一个未结班次
+  （重复 → 409 `shift_already_open`）；不同送件员可各自同时开班。
+- `POST /api/cod/payments` 登记一笔**实际缴款**：
+  - `total_cents` 填实收总额，`items[]` 指明核销该送件员**哪些代收凭据、
+    各付多少**；可以部分付款，也可以一笔付多件，**包括旧班留下的欠款**；
+  - 每条分配金额必须为正（模型层 `gt=0`）、同一笔内凭据不重复
+    （422 `duplicate_voucher_in_payment`）、明细总和必须等于实收
+    （422 `payment_total_mismatch`）、任一凭据不能超缴
+    （422 `voucher_overpayment`，错误体带回该凭据当前欠款）；
+  - 只能核销本送件员的凭据（409 `voucher_courier_mismatch`），
+    已封班次不能再缴款（409 `shift_not_open`）。
+- `POST /api/cod/reversals` 冲正：在该送件员的**任一未结班次**凭**原缴款
+  编号**全笔冲正一次并注明原因；**可冲正前班的缴款**。冲正按原明细恢复
+  各件欠款（一笔 reversal 流水对应原缴款的每条 item），每笔缴款至多冲正
+  一次（409 `payment_already_reversed`）。**实物签收与代收凭据继续有效**。
+
+### 5.4 封账与交班单
+
+- 未结班次的账单由 `GET /api/cod/shifts/{shift_id}` 实时构建，含：
+  接手逐件欠款 `inherited_items`、本班代收 `shift_vouchers`、
+  本班缴款 `payments`（内嵌每条 item 与后续冲正信息）、本班冲正
+  `reversals`（含恢复明细与原因）、交出逐件欠款 `outgoing_items`，
+  以及汇总 `totals` 与账单校验值 `bill_checksum`。
+- 封账 `POST /api/cod/shifts/{shift_id}/seal` 必须携带柜员**刚核对过的**
+  `expected_bill_checksum`。封账事务内重新构建账单：期间若该班新增代收、
+  缴款或冲正，校验值必然变化 → 409 `shift_bill_changed_recheck_required`，
+  错误体直接带回 `latest_bill` 供重新核对；一致则封账并把账单整体冻结为
+  JSON 快照。
+- **交班单封存后始终显示当时的账**：即使其中某笔缴款后来在更晚的班次被
+  冲正，封存单里的原缴款、交出欠款都不变（快照中的缴款 `reversal` 为空）。
+- 现账 `GET /api/cod/couriers/{courier_id}/account` 不看快照、只看流水：
+  逐张凭据给出 `outstanding_cents`（现在还欠多少）、`applied_cents`、
+  每笔核销应用及其 `reversal.reversal_shift_id`（冲正发生在哪班）。
+- 可以**带欠交班**：封账不要求欠款为零，下一班账单的 `inherited_items`
+  自动接住上一班交出的逐件欠款；同一送件员的**首班没有接手欠款**。
+
+### 5.5 报文示例（虚构数据，金额单位：分）
+
+```bash
+B=http://127.0.0.1:8000
+
+# 1) 入柜一件代收件，固定代收额 3500 分
+curl -s -X POST $B/api/packages -H 'Content-Type: application/json' -d '{
+  "operation_id":"OP-COD-IN-A","package_no":"PKG-COD-A",
+  "paper_number":"青梧巷7号","cod_amount_cents":3500}'
+
+# 2) 阿岭开班
+SHF=$(curl -s -X POST $B/api/cod/shifts -H 'Content-Type: application/json' -d '{
+  "operation_id":"OP-SHF-1","courier_id":"COUR-LING","courier_name":"阿岭"}' \
+  | python3 -c "import json,sys;print(json.load(sys.stdin)['shift']['shift_id'])")
+
+# 3) 领取后等额实收签收（产生代收凭据 VCH-...）
+curl -s -X POST $B/api/claims/$CLM/sign -H 'Content-Type: application/json' -d "{
+  \"operation_id\":\"OP-SIGN-A\",\"scanned_entrance_id\":\"E-QW-07\",
+  \"cash_collected_cents\":3500,\"shift_id\":\"$SHF\"}"
+
+# 4) 一笔跨件缴款 4000 分：A 核销 2500、B 核销 1000、C 核销 500
+curl -s -X POST $B/api/cod/payments -H 'Content-Type: application/json' -d "{
+  \"operation_id\":\"OP-PAY-X\",\"shift_id\":\"$SHF\",\"total_cents\":4000,
+  \"items\":[{\"voucher_no\":\"$VA\",\"amount_cents\":2500},
+            {\"voucher_no\":\"$VB\",\"amount_cents\":1000},
+            {\"voucher_no\":\"$VC\",\"amount_cents\":500}]}"
+
+# 5) 取最新账单校验值并封账
+CHK=$(curl -s $B/api/cod/shifts/$SHF \
+  | python3 -c "import json,sys;print(json.load(sys.stdin)['bill']['bill_checksum'])")
+curl -s -X POST $B/api/cod/shifts/$SHF/seal -H 'Content-Type: application/json' -d "{
+  \"operation_id\":\"OP-SEAL-1\",\"expected_bill_checksum\":\"$CHK\"}"
+
+# 6) 下一班冲正上一班那笔缴款（按原明细恢复 A/B/C 的欠款）
+curl -s -X POST $B/api/cod/reversals -H 'Content-Type: application/json' -d "{
+  \"operation_id\":\"OP-REV-X\",\"shift_id\":\"$SHF2\",\"payment_no\":\"$PAY\",
+  \"reason\":\"交班后发现记错缴款柜，全笔冲正\"}"
+```
+
+### 5.6 交错受理与幂等
+
+开班、代收签收、缴款、冲正、封账全部走与门牌业务相同的 `BEGIN IMMEDIATE`
+写事务与 `operation_id` 机制：同编号原样重送返回首次结果（含首次的 `seq`、
+班次号/凭据号/缴款号），改内容 → 409 `operation_id_content_mismatch`。
+因此签收、缴款、冲正与封账任意交错时，每张回执都能按 `event_log.seq` 的
+唯一受理顺序解释；`scripts/concurrency_check.py` 的 [D] 段对此做了并发实测。
+
+---
+
+## 6. 并发、顺序与持久化
 
 - 每个写请求在独立连接上执行 `BEGIN IMMEDIATE`，先取得 SQLite 写锁再做
   幂等检查、业务校验与写入；`busy_timeout=30000` 等待锁释放。因此两人争领、
@@ -355,12 +529,19 @@ curl -s "$B/api/events?limit=50" | python3 -m json.tool
 
 ---
 
-## 6. 已验证的检查清单
+## 7. 已验证的检查清单
 
-- `python -m unittest discover -s tests`：9 组用例全部通过，覆盖版内双射、
-  基线冲突、整批回滚、撤除编号不可复用、接替入口有效性、旧号复用候选冻结、
-  分拆全流程、死路/缺原入口、候选外确认拒绝、合并旧单拦截、换号交换身份
-  连续签收、幂等重放/篡改拒绝、重启持久化。
-- `bash scripts/run_demo.sh`：剧本 40 项 + 重启核对 15 项断言全部通过。
-- `python scripts/concurrency_check.py`：争领唯一赢家、同编号并发幂等、
-  10 轮交错回执均可解释。
+- `python -m unittest discover -s tests`：22 组用例全部通过——门牌侧 9 组
+  （版内双射、基线冲突、整批回滚、撤除编号不可复用、接替入口有效性、
+  旧号复用候选冻结、分拆全流程、死路/缺原入口、候选外确认拒绝、合并旧单
+  拦截、换号交换身份连续签收、幂等重放/篡改拒绝、重启持久化），代收侧 13 组
+  （零元件免班次、等额实收与本人班次校验、失败签收/退回无凭据、已封班次
+  拒签、单送件员单未结班、部分/跨件缴款与超缴/总额/重复凭据拦截、跨送件员
+  拒付、同班/跨班冲正恢复欠款且快照不变、封账校验值乐观核对、交班单会计
+  恒等式、代收写操作幂等）。
+- `bash scripts/run_demo.sh`：门牌剧本 40 项 + 重启核对 15 项断言全部通过。
+- `bash scripts/run_cod_demo.sh`：代收交班剧本 66 项 + 重启核对 8 项断言
+  全部通过，含「跨件缴款在下一班被冲正」时两班交班单与逐件余额的记账对照。
+- `python scripts/concurrency_check.py`：争领唯一赢家、同编号幂等、
+  10 轮门牌交错可解释，以及代收并发缴款超缴拦截、同编号并发只核销一次、
+  5 轮封账×签收交错两种结局均可解释。

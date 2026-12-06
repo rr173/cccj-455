@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS packages (
     operator            TEXT,
     status              TEXT NOT NULL,        -- awaiting_confirmation|claimable|claimed|signed
     anchor_entrance_id  TEXT,                  -- 柜员确认/退回后锁定的追查起点
+    cod_amount_cents    INTEGER NOT NULL DEFAULT 0,  -- 固定代收额（整数分）；省略/旧件为 0
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
@@ -119,6 +120,98 @@ CREATE TABLE IF NOT EXISTS claims (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_claims_active_package
     ON claims(package_no) WHERE status = 'active';
 
+-- ---------------------------------------------------------------------------
+-- 代收现金（货到付款）交班结账
+-- ---------------------------------------------------------------------------
+
+-- 送件员班次：同一送件员同一时刻至多一个 open 班次（见部分唯一索引）。
+-- 封账后 status=sealed，账单快照冻结在 bill_snapshot_json，永不改变；
+-- 之后发生的冲正只影响现账，不回改快照。
+CREATE TABLE IF NOT EXISTS shifts (
+    shift_id            TEXT PRIMARY KEY,       -- 班次编号
+    courier_id          TEXT NOT NULL,          -- 所属送件员
+    courier_name        TEXT NOT NULL,
+    operator            TEXT,
+    status              TEXT NOT NULL,          -- open|sealed
+    opened_at           TEXT NOT NULL,
+    sealed_at           TEXT,
+    bill_snapshot_json  TEXT                    -- 封账时冻结的交班单 JSON
+);
+
+-- 每个送件员至多一个未结班次。
+CREATE UNIQUE INDEX IF NOT EXISTS ux_shift_open_courier
+    ON shifts(courier_id) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS idx_shifts_courier ON shifts(courier_id, status);
+
+-- 代收凭据：一次成功的代收签收恰好产生一张；签收失败/实物退回不产生。
+-- amount_cents 固定等于该件入柜代收额与签收时实收现金。
+CREATE TABLE IF NOT EXISTS cod_vouchers (
+    voucher_no        TEXT PRIMARY KEY,         -- 代收凭据号
+    package_no        TEXT NOT NULL UNIQUE,     -- 一件至多一张凭据
+    claim_no          TEXT NOT NULL,            -- 签收用的领件单
+    courier_id        TEXT NOT NULL,            -- 收款送件员
+    courier_name      TEXT NOT NULL,
+    shift_id          TEXT NOT NULL,            -- 凭据发生班次（签收时该送件员的未结班次）
+    amount_cents      INTEGER NOT NULL,         -- 代收金额（整数分）
+    sign_seq          INTEGER NOT NULL,         -- 签收受理序号
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vouchers_courier ON cod_vouchers(courier_id);
+
+-- 柜台登记的一笔实际缴款（整数分），指明用于核销哪些凭据、各付多少。
+CREATE TABLE IF NOT EXISTS cod_payments (
+    payment_no        TEXT PRIMARY KEY,         -- 缴款编号（冲正凭此号）
+    courier_id        TEXT NOT NULL,            -- 缴款所属送件员（与凭据送件员一致）
+    courier_name      TEXT NOT NULL,
+    shift_id          TEXT NOT NULL,            -- 登记缴款时该送件员的未结班次
+    total_cents       INTEGER NOT NULL,         -- 实收总额
+    operator          TEXT,
+    pay_seq           INTEGER NOT NULL,         -- 缴款受理序号
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payments_courier ON cod_payments(courier_id, pay_seq);
+
+-- 缴款 -> 凭据的核销明细；一笔可付多件、可部分付款。
+CREATE TABLE IF NOT EXISTS cod_payment_items (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    payment_no        TEXT NOT NULL REFERENCES cod_payments(payment_no),
+    voucher_no        TEXT NOT NULL REFERENCES cod_vouchers(voucher_no),
+    amount_cents      INTEGER NOT NULL          -- 本笔对该凭据核销的正数金额
+);
+CREATE INDEX IF NOT EXISTS idx_pay_items_voucher ON cod_payment_items(voucher_no);
+CREATE INDEX IF NOT EXISTS idx_pay_items_payment ON cod_payment_items(payment_no);
+
+-- 缴款冲正：每笔缴款至多全笔冲正一次（见唯一索引）；可在后续未结班次冲正前班缴款。
+-- 冲正按原明细恢复各凭据欠款；代收凭据与实物签收不受影响。
+CREATE TABLE IF NOT EXISTS cod_reversals (
+    reversal_no       TEXT PRIMARY KEY,
+    payment_no        TEXT NOT NULL UNIQUE,
+    courier_id        TEXT NOT NULL,
+    shift_id          TEXT NOT NULL,            -- 冲正发生班次（冲正时该送件员的未结班次）
+    reason            TEXT NOT NULL,
+    operator          TEXT,
+    reversal_seq      INTEGER NOT NULL,
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reversals_courier ON cod_reversals(courier_id, reversal_seq);
+
+-- 代收逐件流水账本：凭据的每一次「发生/缴款核销/冲正恢复」追加一行。
+-- 当前欠款 = amount（voucher 事件）+ 同 voucher 全部 delta 之和；
+-- 某班次接手欠款 = 该班次第一个现金事件 seq 之前该送件员各凭据的欠款。
+CREATE TABLE IF NOT EXISTS cod_ledger (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    courier_id        TEXT NOT NULL,
+    voucher_no        TEXT NOT NULL,
+    event_kind        TEXT NOT NULL,            -- voucher|payment|reversal
+    ref_no            TEXT NOT NULL,            -- voucher_no / payment_no / reversal_no
+    shift_id          TEXT NOT NULL,            -- 事件发生班次
+    seq               INTEGER NOT NULL,         -- 对应写操作受理序号
+    delta_cents       INTEGER NOT NULL,         -- voucher=+amount；payment=-item；reversal=+item
+    created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_courier_seq ON cod_ledger(courier_id, seq);
+CREATE INDEX IF NOT EXISTS idx_ledger_voucher ON cod_ledger(voucher_no, seq);
+
 CREATE TABLE IF NOT EXISTS write_ops (
     operation_id    TEXT PRIMARY KEY,
     op_type         TEXT NOT NULL,
@@ -142,6 +235,22 @@ CREATE INDEX IF NOT EXISTS idx_claims_courier ON claims(courier_id, status);
 CREATE INDEX IF NOT EXISTS idx_edges_removed ON succession_edges(removed_entrance_id);
 """
 
+# 轻量迁移：旧库（代收功能上线前）的 packages 表补列，历史在柜/在途件代收额按零办理。
+MIGRATIONS = (
+    (
+        "packages",
+        "cod_amount_cents",
+        "ALTER TABLE packages ADD COLUMN cod_amount_cents INTEGER NOT NULL DEFAULT 0",
+    ),
+)
+
+
+def _run_migrations(conn: sqlite3.Connection) -> None:
+    for table, column, ddl in MIGRATIONS:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if cols and column not in cols:
+            conn.execute(ddl)
+
 
 def db_path() -> Path:
     """数据库路径由 ``DELIVERY_DB`` 覆盖，便于示例与测试使用独立库。"""
@@ -157,6 +266,7 @@ def init_db(path: Path | str | None = None) -> Path:
     try:
         conn.execute("PRAGMA busy_timeout=30000")
         conn.executescript(SCHEMA_SQL)
+        _run_migrations(conn)
     finally:
         conn.close()
     return path

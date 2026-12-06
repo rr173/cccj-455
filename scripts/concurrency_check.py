@@ -263,6 +263,167 @@ def main() -> int:
         seqs = [e["seq"] for e in ev["events"]]
         expect(seqs == sorted(seqs), f"event_log seq 单调（共 {len(seqs)} 条受理事件）")
 
+        # ---------------------------------------------------------------- D
+        print("\n[D] 代收现金：并发缴款/冲正/封账交错，回执均可按同一受理顺序解释")
+        # D0：再造一名送件员、一个未结班次与两张代收凭据
+        st, r, _ = http("POST", base + "/api/cod/shifts", {
+            "operation_id": "CONC-SHF-COD-1", "courier_id": "COUR-COD",
+            "courier_name": "代收交错员"})
+        assert st == 200, r
+        cod_shift_1 = r["shift"]["shift_id"]
+        voucher_nos = []
+        for i, amt in enumerate((1000, 2000), start=1):
+            pno = f"PKG-COD-RACE-{i}"
+            st, r, _ = http("POST", base + "/api/packages", {
+                "operation_id": f"CONC-COD-IN-{i}", "package_no": pno,
+                "paper_number": "青梧巷竞速1号", "cod_amount_cents": amt})
+            assert st == 200, r
+            st, r, _ = http("POST", f"{base}/api/packages/{pno}/claim", {
+                "operation_id": f"CONC-COD-CLM-{i}", "courier_id": "COUR-COD",
+                "courier_name": "代收交错员"})
+            assert st == 200, r
+            claim_no = r["claim"]["claim_no"]
+            st, r, _ = http("POST", f"{base}/api/claims/{claim_no}/sign", {
+                "operation_id": f"CONC-COD-SIGN-{i}",
+                "scanned_entrance_id": "E-RACE",
+                "cash_collected_cents": amt, "shift_id": cod_shift_1})
+            assert st == 200, r
+            voucher_nos.append(r["cod_voucher"]["voucher_no"])
+        v_a, v_b = voucher_nos
+
+        # D1：6 个线程同时对同一班登记缴款（不同操作编号），各自核销同一批凭据。
+        # 受不超缴约束：v_a 仅欠 1000，而每笔请求都要核销 v_a 300，
+        # 因此最多 3 笔成功，其余必然收到 voucher_overpayment；
+        # 成功笔数与最终逐件余额必须严格对应，不会出现超缴或负欠款。
+        def cod_pay_once(i: int):
+            return http("POST", base + "/api/cod/payments", {
+                "operation_id": f"CONC-COD-PAY-{i}",
+                "shift_id": cod_shift_1, "total_cents": 900,
+                "items": [{"voucher_no": v_a, "amount_cents": 300},
+                          {"voucher_no": v_b, "amount_cents": 600}]})
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            pay_results = list(pool.map(cod_pay_once, range(6)))
+        ok_pays = [x for x in pay_results if x[0] == 200]
+        rejected = [x for x in pay_results
+                    if x[0] == 422 and x[1].get("detail", {}).get("code")
+                    in ("voucher_overpayment", "payment_total_mismatch")]
+        print(f"    并发缴款：成功 {len(ok_pays)} 笔，超缴/总额拒绝 {len(rejected)} 笔，"
+              f"其他 {6 - len(ok_pays) - len(rejected)} 笔")
+        expect(len(ok_pays) + len(rejected) == 6, "所有并发缴款回执非成功即明确的超缴类拒绝")
+        expect(1 <= len(ok_pays) <= 3, "受 v_a 欠款 1000 上限约束，成功笔数在 1..3 之间")
+        expect(len(rejected) >= 3, "超出欠款上限的并发请求均被超缴拦截")
+        st, acct, _ = http("GET", base + "/api/cod/couriers/COUR-COD/account")
+        bals = {v["voucher_no"]: v["outstanding_cents"] for v in acct["vouchers"]}
+        # 成功 k 笔 => v_a 欠 1000-300k、v_b 欠 2000-600k，均不得为负
+        k = len(ok_pays)
+        expect(bals == {v_a: 1000 - 300 * k, v_b: 2000 - 600 * k}
+               and all(x >= 0 for x in bals.values()),
+               f"最终逐件欠款与 {k} 笔成功缴款严格对应（{bals}），无超缴/负欠")
+
+        # D2：8 个线程用同一 operation_id 并发登记同一笔缴款 -> 全部返回同一首次结果。
+        # 核销 v_b（D1 后仍有充足欠款），避免与 D1 的余额耦合。
+        barrier = threading.Barrier(8)
+
+        def same_op_pay(_i: int):
+            barrier.wait()
+            return http("POST", base + "/api/cod/payments", {
+                "operation_id": "CONC-COD-PAY-SAME",
+                "shift_id": cod_shift_1, "total_cents": 100,
+                "items": [{"voucher_no": v_b, "amount_cents": 100}]})
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            same_results = list(pool.map(same_op_pay, range(8)))
+        seqs_pay = {x[1].get("seq") for x in same_results if x[0] == 200}
+        pay_nos = {x[1].get("payment", {}).get("payment_no")
+                   for x in same_results if x[0] == 200}
+        replay_n = sum(1 for x in same_results if x[2].get("X-Idempotent-Replay") == "true")
+        expect(all(x[0] == 200 for x in same_results), "同编号并发缴款全部 200")
+        expect(len(seqs_pay) == 1 and len(pay_nos) == 1,
+               "同编号并发缴款返回同一 seq 与同一缴款编号")
+        expect(replay_n == 7, "除首个受理外其余 7 个带幂等重放头")
+        st, vb_detail, _ = http("GET", base + f"/api/cod/vouchers/{v_b}")
+        expect(vb_detail["applied_cents"] == 600 * k + 100,
+               "幂等并发只核销一次，applied 金额不重复累计")
+
+        # D3：封账 vs 新增代收签收 并发交错，跑 5 轮，每轮回执必须能对应唯一顺序
+        for i in range(5):
+            st, sh, _ = http("GET", base + f"/api/cod/shifts/{cod_shift_1}")
+            if sh["status"] == "sealed":
+                # 上一轮封账先提交 -> 开新班继续
+                st, r, _ = http("POST", base + "/api/cod/shifts", {
+                    "operation_id": f"CONC-SHF-COD-NEXT-{i}", "courier_id": "COUR-COD",
+                    "courier_name": "代收交错员"})
+                assert st == 200, r
+                cod_shift_1 = r["shift"]["shift_id"]
+                st, sh, _ = http("GET", base + f"/api/cod/shifts/{cod_shift_1}")
+            assert sh["status"] == "open"
+            checksum = sh["bill"]["bill_checksum"]
+            # 再准备一件可签收的代收件，让「新增代收」也参与交错
+            pno = f"PKG-COD-IT-{i}"
+            st, _, _ = http("POST", base + "/api/packages", {
+                "operation_id": f"CONC-COD-IT-IN-{i}", "package_no": pno,
+                "paper_number": "青梧巷竞速1号", "cod_amount_cents": 500})
+            assert st == 200
+            st, r, _ = http("POST", f"{base}/api/packages/{pno}/claim", {
+                "operation_id": f"CONC-COD-IT-CLM-{i}", "courier_id": "COUR-COD",
+                "courier_name": "代收交错员"})
+            assert st == 200
+            it_claim = r["claim"]["claim_no"]
+            seal_body = {
+                "operation_id": f"CONC-COD-SEAL-{i}",
+                "expected_bill_checksum": checksum,
+            }
+            sign_body = {
+                "operation_id": f"CONC-COD-IT-SIGN-{i}",
+                "scanned_entrance_id": "E-RACE",
+                "cash_collected_cents": 500,
+                "shift_id": cod_shift_1,
+            }
+            bar = threading.Barrier(2)
+
+            def do_seal():
+                bar.wait()
+                return http("POST", f"{base}/api/cod/shifts/{cod_shift_1}/seal", seal_body)
+
+            def do_sign():
+                bar.wait()
+                return http("POST", f"{base}/api/claims/{it_claim}/sign", sign_body)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_seal = pool.submit(do_seal)
+                f_sign = pool.submit(do_sign)
+                seal_st, seal_j, _ = f_seal.result()
+                sign_st, sign_j, _ = f_sign.result()
+
+            explainable = False
+            if seal_st == 200 and sign_st == 200:
+                # 不可能同时成立（封账后班次不可再签收），除非签收先提交且其改变了
+                # 账单 -> 封账应 409；两者都 200 说明逻辑有误
+                explainable = False
+            elif seal_st == 200 and sign_st == 409 \
+                    and sign_j.get("detail", {}).get("code") == "shift_not_open":
+                explainable = True  # 封账先提交：签收落在已封班次
+            elif (seal_st == 409 and sign_st == 200
+                  and seal_j.get("detail", {}).get("code")
+                  == "shift_bill_changed_recheck_required"):
+                explainable = True  # 签收先提交：账单变化，封账被要求重新核对
+            print(f"    轮 {i}: 封账={seal_st} 签收={sign_st} "
+                  f"{'可解释' if explainable else '不可解释'}")
+            expect(explainable,
+                   f"轮 {i} 封账/签收交错回执对应唯一受理顺序 "
+                   f"(seal={seal_st} {seal_j.get('detail', {}).get('code')}, "
+                   f"sign={sign_st} {sign_j.get('detail', {}).get('code')})")
+
+        # 最终不变量：所有凭据欠款在 [0, 代收额] 内；event_log 仍单调
+        st, acct, _ = http("GET", base + "/api/cod/couriers/COUR-COD/account")
+        invariant = all(0 <= v["outstanding_cents"] <= v["amount_cents"]
+                        for v in acct["vouchers"])
+        expect(invariant, "交错后每张凭据 0 <= 欠款 <= 代收额，无超缴")
+        st, ev, _ = http("GET", base + "/api/events?limit=800")
+        seqs = [e["seq"] for e in ev["events"]]
+        expect(seqs == sorted(seqs), f"event_log seq 仍单调（共 {len(seqs)} 条）")
+
     finally:
         stop_server(proc, log_f)
 

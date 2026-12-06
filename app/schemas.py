@@ -31,6 +31,10 @@ class IntakeIn(BaseModel):
     package_no: str = Field(min_length=1, max_length=64, description="虚构件号")
     paper_number: str = Field(min_length=1, max_length=128, description="纸单上门牌原文")
     version: int | None = Field(default=None, ge=1, description="纸单注明的门牌表版本；省略则查入柜时已发布的各版")
+    cod_amount_cents: int = Field(
+        default=0, ge=0,
+        description="固定代收额（整数分，只登记实收现金口径）；省略为零，已有旧件也按零办理",
+    )
     operator: str | None = Field(default="counter-01", max_length=64)
 
 
@@ -51,10 +55,53 @@ class ClaimIn(BaseModel):
 class SignIn(BaseModel):
     operation_id: str = Field(min_length=1, max_length=128)
     scanned_entrance_id: str = Field(min_length=1, max_length=64, description="送件员现场扫到的入口编号")
+    # 代收件签收时填报的实收现金（整数分），必须等于该件固定代收额；零元件省略。
+    cash_collected_cents: int | None = Field(default=None, ge=0)
+    # 领件员本人当前的未结班次；代收件必填，零元件不得填写。
+    shift_id: str | None = Field(default=None, max_length=64)
     operator: str | None = Field(default="courier-app", max_length=64)
 
 
 class ReturnIn(BaseModel):
     operation_id: str = Field(min_length=1, max_length=128)
     reason: str | None = Field(default=None, max_length=500)
+    operator: str | None = Field(default="counter-01", max_length=64)
+
+
+# ---------------------------------------------------------------------------
+# 代收现金交班结账
+# ---------------------------------------------------------------------------
+
+class ShiftOpenIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
+    courier_id: str = Field(min_length=1, max_length=64, description="开班的送件员编号")
+    courier_name: str = Field(min_length=1, max_length=64)
+    operator: str | None = Field(default="counter-01", max_length=64)
+
+
+class PaymentItemIn(BaseModel):
+    voucher_no: str = Field(min_length=1, max_length=64, description="要核销的代收凭据号")
+    amount_cents: int = Field(gt=0, description="本笔对该凭据核销的正数金额（整数分），不得超缴")
+
+
+class PaymentIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
+    shift_id: str = Field(min_length=1, max_length=64, description="登记本笔缴款的未结班次（必须属于该送件员）")
+    total_cents: int = Field(gt=0, description="本笔实际收到的现金总额（整数分）")
+    items: list[PaymentItemIn] = Field(min_length=1, description="核销明细：正数、总和等于实收、任一凭据不超缴")
+    operator: str | None = Field(default="counter-01", max_length=64)
+
+
+class ReversalIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
+    shift_id: str = Field(min_length=1, max_length=64, description="办理冲正的未结班次（必须与原缴款同一送件员）")
+    payment_no: str = Field(min_length=1, max_length=64, description="原缴款编号；整笔冲正且只能一次")
+    reason: str = Field(min_length=2, max_length=500, description="冲正原因（必填留痕）")
+    operator: str | None = Field(default="counter-01", max_length=64)
+
+
+class ShiftSealIn(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
+    # 柜员刚核对过的班次账单校验值；期间新增代收/缴款/冲正会使校验值变化，须重新核对。
+    expected_bill_checksum: str = Field(min_length=1, max_length=128)
     operator: str | None = Field(default="counter-01", max_length=64)

@@ -111,6 +111,15 @@ def package_dict(conn: sqlite3.Connection, p: sqlite3.Row) -> dict[str, Any]:
         (p["package_no"],),
     ).fetchall()
 
+    voucher_row = conn.execute(
+        "SELECT * FROM cod_vouchers WHERE package_no=?", (p["package_no"],)
+    ).fetchone()
+    cod_voucher = None
+    if voucher_row is not None:
+        from . import cod as C
+
+        cod_voucher = C.voucher_dict(conn, voucher_row)
+
     return {
         "package_no": p["package_no"],
         "paper_number": p["paper_number"],
@@ -119,6 +128,8 @@ def package_dict(conn: sqlite3.Connection, p: sqlite3.Row) -> dict[str, Any]:
         "operator": p["operator"],
         "status": p["status"],
         "anchor_entrance_id": p["anchor_entrance_id"],
+        "cod_amount_cents": p["cod_amount_cents"],
+        "cod_voucher": cod_voucher,
         "created_at": p["created_at"],
         "updated_at": p["updated_at"],
         "origins": origins,
